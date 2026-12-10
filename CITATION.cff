@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "Si usas este proyecto, cítalo y menciona a su autor principal."
+title: "ColaboraCar – Movilidad Colaborativa UTP"
+type: software
+license: Apache-2.0
+date-released: 2026-12-09
+authors:
+  - family-names: "Guarniz Cruz"
+    given-names: "Manuel Elmer Esteban"
+    email: "cruzemg95@gmail.com"
+  - family-names: "Sebastián Lizárraga"
+    given-names: "Antony Joel"
+    email: "u24217969@utp.edu.pe"
+  - family-names: "Aylas Rodríguez"
+    given-names: "Frans Misael"
+    email: "u23226393@utp.edu.pe"
+  - family-names: "Cáceres Fuertes"
+    given-names: "José María"
+    email: "u22247082@utp.edu.pe"
+  - family-names: "Campos Cruz"
+    given-names: "Lucy Florelita"
+    email: "u23201278@utp.edu.pe"

@@ -1,0 +1,3696 @@
+openapi: 3.1.0
+
+info:
+  title: ColaboraCar API
+  version: 0.1.0
+  summary: Contrato entre el frontend (React) y el backend (Spring Boot) de ColaboraCar.
+  description: |
+    Contrato de la API REST de ColaboraCar para el alcance actual (RF-01 a RF-22 y
+    RN-01 a RN-16 del `README.md`): autenticación, registro, catálogos, archivos,
+    vehículo, viajes, reservas, perfil y billetera.
+
+    ## Convenciones
+
+    - **Campos JSON**: inglés en `camelCase`. El backend traduce hacia y desde los
+      documentos de MongoDB, que están en español y `snake_case` (cada schema indica su
+      colección de origen).
+    - **Identificadores**: cadenas de 24 caracteres hexadecimales (ObjectId de MongoDB).
+    - **Fechas**: ISO 8601 en UTC (`2026-10-09T13:30:00Z`). El frontend las muestra en la
+      hora de Perú (`America/Lima`, UTC-5).
+    - **Coordenadas**: objeto `{ lat, lng }` en grados decimales. El backend las convierte
+      al `Point` GeoJSON (`[lng, lat]`) que se guarda en MongoDB.
+    - **Créditos**: enteros (1 crédito = S/ 1). Reservar retiene el total del saldo
+      disponible (RN-39); cancelar lo reembolsa y finalizar el viaje lo paga al conductor
+      (RN-40). Cada cambio queda como movimiento en `GET /wallet/movements`.
+    - **Listas**: se devuelven dentro de `{ "data": [...] }`. Un recurso individual se
+      devuelve directamente, sin envoltorio.
+    - **Errores**: toda respuesta 4xx o 5xx tiene el cuerpo `Error`:
+      `{ code, message, errors?, details? }`. `message` va en español y se puede mostrar
+      al usuario; `code` es estable y es lo que el frontend debe usar para decidir.
+    - **Fotos**: la imagen se sube primero con `POST /files`, que devuelve su `id`. Los
+      formularios de perfil y de vehículo siguen en JSON y envían ese `id` en
+      `photoFileId`; las respuestas devuelven la imagen en `photoUrl`.
+
+    ## Estado del backend
+
+    El backend implementa todos los endpoints de este contrato, excepto `POST /files`.
+    Mientras ese endpoint no exista, `photoFileId` es opcional en todos los formularios
+    (también donde este contrato lo marca como obligatorio) y `photoUrl` llega como
+    `null` en el perfil, el vehículo y el conductor de un viaje.
+
+    ## Autenticación
+
+    Los endpoints protegidos reciben un JWT en `Authorization: Bearer <token>`. La API es
+    stateless. Hay tres tipos de token, que se distinguen por el claim `scope`:
+
+    | `scope` | Lo emite | Sirve para |
+    | --- | --- | --- |
+    | `REGISTRATION` | `POST /auth/register` | `POST /files`, `POST /auth/complete-profile` y `POST /vehicles` |
+    | `PRE_AUTH` | `POST /auth/login` (primer login de la cuenta) | `POST /auth/verify-code` y `POST /auth/resend-code` |
+    | `SESSION` | `POST /auth/verify-code` y `POST /auth/login` (logins siguientes) | Todos los endpoints protegidos |
+
+    Un token con un `scope` que el endpoint no admite recibe `403 FORBIDDEN_SCOPE`. Las
+    respuestas incluyen `expiresIn` (segundos), así que el frontend no necesita conocer
+    las duraciones.
+
+servers:
+  - url: http://localhost:8080/api
+    description: Backend local (Spring Boot)
+  - url: http://localhost:3000/api
+    description: API simulada con MSW (valor por defecto de VITE_API_BASE_URL)
+
+tags:
+  - name: Auth
+    description: Inicio de sesión con OTP, registro y cierre de sesión (RF-01 a RF-06).
+  - name: Catalogs
+    description: Departamentos, distritos y sedes para los formularios. Son públicos.
+  - name: Files
+    description: |
+      Carga de las fotos de perfil y de vehículo (colección `archivos`). Pendiente en el
+      backend.
+  - name: Vehicles
+    description: Vehículo del conductor, embebido en su usuario (RF-07, RF-08, RF-22).
+  - name: Rides
+    description: Listado, detalle, publicación y reserva de viajes (RF-09 a RF-18).
+  - name: Bookings
+    description: Reservas del pasajero en Mis viajes (RF-06).
+  - name: Users
+    description: Perfil del usuario autenticado (RF-19 a RF-21, RN-14).
+  - name: Wallet
+    description: Billetera, recarga simulada con Yape y retiro del conductor (RF-11, RF-12).
+  - name: History
+    description: Historial de viajes terminados, como pasajero y como conductor (RF-09).
+  - name: Ratings
+    description: Calificaciones entre participantes de un viaje completado (RF-10, RN-47).
+  - name: Notifications
+    description: |
+      Bandeja y contador de notificaciones (RF-13, P18), con avisos en tiempo real por
+      Server-Sent Events. Cada usuario solo ve y marca las suyas (RN-34).
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: Crear una cuenta
+      description: |
+        Crea el usuario en estado `PROFILE_PENDING` con la contraseña cifrada (BCrypt) y
+        devuelve un token `REGISTRATION` para completar el perfil y, si corresponde,
+        registrar el vehículo. La confirmación de contraseña se valida solo en el frontend.
+        Solo se admiten correos del dominio `utp.edu.pe` (RN-02).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Usuario creado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterResponse"
+        "400":
+          description: Datos de registro inválidos (`VALIDATION_ERROR`). `errors` detalla cada campo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: email
+                    message: El correo debe ser del dominio utp.edu.pe
+                  - field: password
+                    message: La contraseña debe tener al menos 8 caracteres con letras, números y símbolos
+                  - field: acceptedTerms
+                    message: Debes aceptar los términos y condiciones
+        "409":
+          description: El correo ya está en uso (`EMAIL_ALREADY_REGISTERED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: EMAIL_ALREADY_REGISTERED
+                message: El correo ya está en uso
+
+  /auth/complete-profile:
+    post:
+      tags: [Auth]
+      operationId: completeProfile
+      summary: Completar el perfil
+      description: |
+        Guarda los datos personales, la foto y, si llega, la necesidad de asistencia de
+        movilidad (RN-17, solo con `consent: true`); asigna el rol `PASSENGER` y deja la cuenta
+        en estado `ACTIVE`. Todos los datos son obligatorios, incluida la foto (RN-04),
+        que se sube antes con `POST /files`. Admite un token `REGISTRATION` o, si el usuario abandonó el registro y
+        luego inició sesión, un token `SESSION`.
+
+        El backend copia el `id` y el `name` de departamento, distrito y sede dentro del
+        usuario.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteProfileRequest"
+      responses:
+        "200":
+          description: Perfil completado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Perfil completado correctamente
+        "400":
+          description: |
+            Datos inválidos (`VALIDATION_ERROR`), catálogo inexistente o inconsistente
+            (`INVALID_CATALOG_REFERENCE`): por ejemplo, un distrito que no pertenece al
+            departamento; o foto inexistente, de otro usuario o de otro propósito
+            (`INVALID_FILE_REFERENCE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: lastName
+                    message: Los apellidos son obligatorios
+                  - field: campusId
+                    message: La sede es obligatoria
+                  - field: photoFileId
+                    message: La foto de perfil es obligatoria
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Iniciar sesión (credenciales)
+      description: |
+        Valida correo y contraseña. Solo se admiten correos del dominio `utp.edu.pe` (RN-01).
+        El código OTP se pide solo en el primer login de la cuenta (RN-35), según
+        `usuarios.ultima_conexion`:
+
+        - **Primer login** (`ultima_conexion` vacía): genera un código OTP de 6 dígitos, lo
+          envía al correo y devuelve un token `PRE_AUTH` con `otp`. Ese token todavía no da
+          acceso a la aplicación: solo permite verificar o reenviar el código.
+        - **Logins siguientes:** actualiza `ultima_conexion` y devuelve directamente el token
+          `SESSION` con `user`, sin OTP.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: |
+            Credenciales válidas. Con `scope` `PRE_AUTH` (primer login) trae `otp`; con
+            `scope` `SESSION` (logins siguientes) trae `user`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          description: Falta el correo o la contraseña, o el correo no es del dominio `utp.edu.pe` (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: password
+                    message: La contraseña es obligatoria
+        "401":
+          description: Correo o contraseña incorrectos (`INVALID_CREDENTIALS`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_CREDENTIALS
+                message: Correo o contraseña incorrectos
+        "403":
+          description: La cuenta está bloqueada (`ACCOUNT_BLOCKED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/verify-code:
+    post:
+      tags: [Auth]
+      operationId: verifyCode
+      summary: Iniciar sesión (paso 2, código OTP)
+      description: |
+        Verifica el código OTP del usuario del token `PRE_AUTH`. Si es correcto, elimina
+        el código, registra `ultima_conexion` (desde entonces el login ya no pide OTP, RN-35)
+        y devuelve el token `SESSION`. El código expira a los 5 minutos y admite
+        3 intentos (RF-03, RNF-03).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VerifyCodeRequest"
+      responses:
+        "200":
+          description: Código correcto; sesión verificada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerifyCodeResponse"
+        "400":
+          description: |
+            Código incorrecto (`OTP_INVALID`, con `details.attemptsLeft`), código expirado
+            (`OTP_EXPIRED`, hay que reenviarlo) o formato inválido (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: OTP_INVALID
+                message: Código inválido. Te quedan 2 intentos.
+                details:
+                  attemptsLeft: 2
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: |
+            Se agotaron los 3 intentos (`OTP_ATTEMPTS_EXCEEDED`). El código queda
+            invalidado: hay que reenviarlo o volver a iniciar sesión.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/resend-code:
+    post:
+      tags: [Auth]
+      operationId: resendCode
+      summary: Reenviar el código OTP
+      description: |
+        Reemplaza el código OTP vigente por uno nuevo, reinicia los intentos y lo envía al
+        correo. Solo se permite 45 segundos después del último envío (RF-03). No lleva
+        cuerpo.
+      responses:
+        "200":
+          description: Código reenviado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResendCodeResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: |
+            Aún no pasan los 45 segundos (`OTP_RESEND_TOO_SOON`, con
+            `details.retryAfter` en segundos).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: OTP_RESEND_TOO_SOON
+                message: Podrás reenviar el código en 20 segundos
+                details:
+                  retryAfter: 20
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Cerrar sesión
+      description: |
+        Como la API es stateless, el cierre de sesión efectivo ocurre en el frontend al
+        eliminar las cookies. El endpoint existe para dejar registro y no lleva cuerpo.
+      responses:
+        "200":
+          description: Sesión cerrada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Sesión cerrada correctamente
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /catalogs/departments:
+    get:
+      tags: [Catalogs]
+      operationId: listDepartments
+      summary: Listar departamentos
+      description: Ordenados por nombre.
+      security: []
+      responses:
+        "200":
+          description: Departamentos.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Department"
+
+  /catalogs/districts:
+    get:
+      tags: [Catalogs]
+      operationId: listDistricts
+      summary: Listar los distritos de un departamento
+      description: Ordenados por nombre.
+      security: []
+      parameters:
+        - name: departmentId
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+      responses:
+        "200":
+          description: Distritos del departamento. Lista vacía si el departamento no existe.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/District"
+        "400":
+          description: Falta `departmentId` o no es un identificador válido (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: departmentId
+                    message: El parámetro departmentId es obligatorio
+
+  /catalogs/campuses:
+    get:
+      tags: [Catalogs]
+      operationId: listCampuses
+      summary: Listar las sedes universitarias de un distrito
+      description: Solo sedes activas, ordenadas por nombre.
+      security: []
+      parameters:
+        - name: districtId
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+      responses:
+        "200":
+          description: Sedes del distrito. Lista vacía si el distrito no existe o no tiene sedes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Campus"
+        "400":
+          description: Falta `districtId` o no es un identificador válido (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: districtId
+                    message: El parámetro districtId es obligatorio
+
+  /files:
+    post:
+      tags: [Files]
+      operationId: uploadFile
+      summary: Subir una foto
+      description: |
+        Guarda la imagen en el servidor, registra el documento en `archivos` y devuelve
+        su `id` y su `url`. El `id` se envía después como `photoFileId` en el formulario
+        de perfil o de vehículo; una imagen que no se llega a usar se puede descartar.
+
+        Admite JPG y PNG de hasta 5 MB. Admite un token `REGISTRATION` (durante el
+        registro) o `SESSION`.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/FileUploadRequest"
+      responses:
+        "201":
+          description: Imagen guardada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadedFile"
+        "400":
+          description: Falta el archivo o el propósito no es válido (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: file
+                    message: La imagen es obligatoria
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          description: La imagen supera los 5 MB (`FILE_TOO_LARGE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FILE_TOO_LARGE
+                message: La imagen no puede superar los 5 MB
+        "415":
+          description: El archivo no es JPG ni PNG (`UNSUPPORTED_FILE_TYPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: UNSUPPORTED_FILE_TYPE
+                message: Solo se admiten imágenes JPG o PNG
+
+  /vehicles:
+    post:
+      tags: [Vehicles]
+      operationId: registerVehicle
+      summary: Registrar el vehículo
+      description: |
+        Guarda el vehículo dentro del usuario y le agrega el rol `DRIVER`. Admite un token
+        `REGISTRATION` (durante el registro) o `SESSION` (un pasajero que registra su
+        vehículo más adelante). El perfil debe estar completo. Un usuario solo puede tener
+        un vehículo.
+
+        Todos los campos son obligatorios, excepto la casilla «Soy el propietario», la
+        foto y la accesibilidad (RN-06, RN-18). Una moto no puede marcar ningún check de
+        accesibilidad.
+
+        `soat` es obligatorio (RN-36; decisión del 2026-11-21): «El SOAT es obligatorio». Debe
+        estar vigente hoy y durar como máximo `max_dias_soat` días (366 por defecto, colección `app`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VehicleCreateRequest"
+      responses:
+        "201":
+          description: Vehículo registrado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Vehicle"
+        "400":
+          description: |
+            Datos del vehículo inválidos (`VALIDATION_ERROR`; `errors` detalla cada campo),
+            foto inexistente, de otro usuario o de otro propósito
+            (`INVALID_FILE_REFERENCE`) o SOAT que no está vigente hoy (`SOAT_NOT_VALID`:
+            «Tu SOAT no está vigente. No puedes registrar el vehículo sin un SOAT vigente.»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: plate
+                    message: La placa debe tener el formato ABC-123
+                  - field: ownerDni
+                    message: El DNI debe tener 8 dígitos
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            La placa pertenece a otro usuario (`PLATE_ALREADY_REGISTERED`), el usuario ya
+            tiene un vehículo (`VEHICLE_ALREADY_REGISTERED`) o aún no completó su perfil
+            (`PROFILE_INCOMPLETE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: PLATE_ALREADY_REGISTERED
+                message: La placa ya está registrada
+
+  /vehicles/me:
+    get:
+      tags: [Vehicles]
+      operationId: getMyVehicle
+      summary: Consultar mi vehículo
+      description: |
+        Lo usa «Publicar un viaje» para saber si el usuario puede publicar (RN-24), mostrar
+        la accesibilidad del vehículo (RN-18) y validar el SOAT en la fecha de salida
+        (RN-37).
+      responses:
+        "200":
+          description: Vehículo del usuario.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Vehicle"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: El usuario no tiene vehículo registrado (`VEHICLE_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VEHICLE_NOT_FOUND
+                message: No tienes un vehículo registrado
+    put:
+      tags: [Vehicles]
+      operationId: updateMyVehicle
+      summary: Actualizar mi vehículo
+      description: |
+        Reemplaza los datos editables del vehículo y actualiza la copia en los viajes del
+        conductor en estado `PUBLISHED` o `IN_PROGRESS`. `ownerDni` no se modifica aquí.
+
+        Si el usuario todavía no tiene vehículo, lo registra en lugar de rechazar la
+        solicitud: guarda el vehículo, le agrega el rol `DRIVER` y no hay viajes que
+        actualizar. En ese caso el perfil debe estar completo y `ownerDni` es opcional: si
+        no llega, se usa el DNI del usuario, si lo registró.
+
+        Si `seats` baja, las plazas de los viajes ya publicados no cambian.
+
+        Todos los datos son obligatorios, incluida la foto (RN-15): si el vehículo aún no
+        tiene foto, `photoFileId` es obligatorio. De las casillas, solo es obligatoria la
+        de términos y condiciones (RN-16).
+
+        `soat` es obligatorio (RN-15, RN-36): sin `photoFileId` se conserva la foto del
+        certificado anterior. Si `accessibility` no llega, se conserva la actual. Si el vehículo
+        pasa a ser una moto sin enviar `accessibility`, se le quitan los checks (RN-18). La
+        copia en los viajes activos incluye la accesibilidad y el fin del SOAT.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VehicleUpdateRequest"
+      responses:
+        "200":
+          description: Vehículo actualizado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Vehicle"
+        "400":
+          description: |
+            Datos del vehículo inválidos (`VALIDATION_ERROR`; `errors` detalla cada campo),
+            foto inexistente, de otro usuario o de otro propósito
+            (`INVALID_FILE_REFERENCE`) o SOAT que no está vigente hoy (`SOAT_NOT_VALID`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: seats
+                    message: Las plazas deben estar entre 1 y 10
+                  - field: brand
+                    message: La marca es obligatoria
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            La placa pertenece a otro usuario (`PLATE_ALREADY_REGISTERED`) o el usuario no
+            tiene vehículo y aún no completó su perfil (`PROFILE_INCOMPLETE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /rides:
+    get:
+      tags: [Rides]
+      operationId: listRides
+      summary: Listar los viajes disponibles
+      description: |
+        Devuelve una página de 20 viajes en estado `PUBLISHED` de todas las sedes (RN-49),
+        con salida futura y con plazas disponibles, ordenados por `departureTime`
+        ascendente. No incluye los viajes publicados por el propio usuario. Cada viaje
+        lleva la ciudad de su sede (`campus.city`).
+
+        Cada elemento trae `conditions`, de modo que el modal «Condiciones del viaje» no
+        necesita otra petición. La respuesta trae además la reserva activa del usuario
+        (`activeBooking`, RN-23) y su bloqueo por cancelaciones (`bookingBlock`, RN-38):
+        si alguno no es `null`, el dashboard deshabilita «Reservar».
+      parameters:
+        - name: campusId
+          in: query
+          required: false
+          description: Restringe el listado a una sede. Sin él se listan todas (RN-49).
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+        - name: destination
+          in: query
+          required: false
+          description: |
+            Texto a buscar en la etiqueta o la dirección del destino, sin distinguir
+            mayúsculas ni tildes.
+          schema:
+            type: string
+            maxLength: 100
+          example: Huaca del Dragón
+        - name: time
+          in: query
+          required: false
+          description: |
+            Hora de salida mínima, en formato `HH:mm` de 24 horas y hora de Perú. Devuelve
+            los viajes de hoy que salen a esa hora o después.
+          schema:
+            type: string
+            pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: "14:15"
+        - name: passengers
+          in: query
+          required: false
+          description: Plazas que se necesitan; filtra por `availableSeats >= passengers`.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 99
+            default: 1
+        - name: accessible
+          in: query
+          required: false
+          description: Con `true`, solo los viajes cuyo vehículo es apto para silla de ruedas plegable (RN-19).
+          schema:
+            type: boolean
+            default: false
+        - name: page
+          in: query
+          required: false
+          description: Página de 20 viajes, desde 1 (RF-03).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 9999
+            default: 1
+      responses:
+        "200":
+          description: Página de viajes disponibles.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RidePage"
+        "400":
+          description: Algún filtro tiene un formato inválido (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: time
+                    message: La hora debe tener el formato HH:mm
+                  - field: passengers
+                    message: El número de pasajeros debe ser al menos 1
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      tags: [Rides]
+      operationId: publishRide
+      summary: Publicar un viaje
+      description: |
+        Crea el viaje en estado `PUBLISHED`; queda visible de inmediato en el listado.
+        Exige un vehículo `ACTIVE` (RN-24), no haber superado el límite de cancelaciones
+        (RN-30) y, si el vehículo declaró SOAT, que siga vigente en la fecha de salida
+        (RN-37). El viaje copia la accesibilidad del vehículo y el fin de su SOAT.
+
+        El backend toma del usuario autenticado el conductor, el vehículo y la sede, y
+        calcula `distanceKm` (línea recta entre origen, paradas y destino) y
+        `durationMin` (estimación a partir de la distancia). El frontend no los envía.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RideCreateRequest"
+      responses:
+        "201":
+          description: Viaje publicado.
+          headers:
+            Location:
+              description: Ruta del viaje creado (`/api/rides/{rideId}`).
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RideDetail"
+        "400":
+          description: |
+            Datos inválidos (`VALIDATION_ERROR`): por ejemplo, `departureTime` en el
+            pasado o fuera del horario de salida, `pricePerSeat` fuera del rango permitido,
+            `seats` mayor que las plazas del vehículo o más paradas de las permitidas. Los
+            límites son los de la colección `app` (RN-31; por defecto 6:00 a 23:00, 1 a 10
+            créditos y 5 paradas) y el mensaje de error lleva los valores vigentes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: departureTime
+                    message: La hora de salida debe ser futura y estar entre las 6:00 y las 23:00
+                  - field: pricePerSeat
+                    message: El precio por plaza debe estar entre 1 y 10
+                  - field: seats
+                    message: Las plazas no pueden superar las de tu vehículo
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            El usuario no tiene un vehículo activo (`VEHICLE_REQUIRED`), canceló
+            `max_cancelaciones_conductor` (10) viajes o más en los últimos
+            `ventana_cancelaciones_dias` (30) (`DRIVER_CANCELLATION_LIMIT`, con `details.count`
+            y `details.until`) o el token no es de sesión (`FORBIDDEN_SCOPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                sinVehiculo:
+                  value:
+                    code: VEHICLE_REQUIRED
+                    message: Registra un vehículo para publicar viajes
+                limiteDeCancelaciones:
+                  value:
+                    code: DRIVER_CANCELLATION_LIMIT
+                    message: Cancelaste 10 viajes en los últimos 30 días. Podrás publicar de nuevo desde el 14/11.
+                    details:
+                      count: 10
+                      until: "2026-11-14T15:00:00Z"
+        "409":
+          description: El SOAT del vehículo no está vigente en la fecha de salida (`SOAT_EXPIRES_BEFORE_DEPARTURE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: SOAT_EXPIRES_BEFORE_DEPARTURE
+                message: Tu SOAT vence antes de la salida. Actualízalo en tu perfil para publicar.
+
+  /rides/mine:
+    get:
+      tags: [Rides]
+      operationId: listMyRides
+      summary: Listar mis viajes publicados y en curso
+      description: |
+        Viajes del conductor autenticado en estado `PUBLISHED` o `IN_PROGRESS`: el que está
+        en curso primero y luego por `departureTime` ascendente. Cada uno trae sus reservas
+        activas y sus plazos. Lo usan el dashboard en modo conductor (P06, frame 06-F) y Mis
+        viajes (P17, frame 17-B), con el contador de cancelaciones (RN-30).
+      responses:
+        "200":
+          description: Viajes activos del conductor.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, cancellations]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DriverRide"
+                  cancellations:
+                    $ref: "#/components/schemas/CancellationCounter"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /rides/publish-limits:
+    get:
+      tags: [Rides]
+      operationId: getPublishLimits
+      summary: Consultar los límites para publicar un viaje
+      description: |
+        Límites vigentes de la colección `app` (RN-31) que valida `POST /rides`, para que el
+        formulario de Publicar viaje (P11) aplique los mismos: horario de salida en hora de
+        Perú (RN-12), precio por plaza (RN-13), paradas y condiciones (RN-10). Si
+        `departureFrom` es posterior a `departureTo`, el horario cruza la medianoche.
+      responses:
+        "200":
+          description: Límites de publicación.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishLimits"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /rides/{rideId}:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    get:
+      tags: [Rides]
+      operationId: getRide
+      summary: Consultar el detalle de un viaje
+      description: |
+        Devuelve el viaje con la ruta completa (origen, paradas y destino con
+        coordenadas) para dibujar el mapa. Responde para cualquier estado del viaje.
+        Trae también lo que decide la barra inferior del detalle (P09): la reserva
+        activa del usuario en este viaje (`myBooking`), su reserva activa en otro viaje
+        (`activeBooking`, RN-23) y, si no tiene ninguna, su bloqueo por cancelaciones
+        (`bookingBlock`, RN-38).
+      responses:
+        "200":
+          description: Detalle del viaje.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RideDetail"
+                  - type: object
+                    required: [myBooking, activeBooking, bookingBlock]
+                    properties:
+                      myBooking:
+                        oneOf:
+                          - $ref: "#/components/schemas/MyBooking"
+                          - type: "null"
+                      activeBooking:
+                        oneOf:
+                          - $ref: "#/components/schemas/ActiveBooking"
+                          - type: "null"
+                        description: Reserva activa en otro viaje (RN-23).
+                      bookingBlock:
+                        oneOf:
+                          - $ref: "#/components/schemas/CancellationBlock"
+                          - type: "null"
+                        description: Bloqueo del pasajero por cancelaciones (RN-38).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/RideNotFound"
+
+  /rides/{rideId}/reserve:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags: [Rides]
+      operationId: reserveRide
+      summary: Reservar un viaje
+      description: |
+        Descuenta las plazas de forma atómica, crea la reserva en estado `CONFIRMED` y
+        pasa el total (`plazas × pricePerSeat`) del saldo disponible a retenido
+        (movimiento `BOOKING_HOLD`, RN-39), todo en una misma transacción. Un pasajero
+        solo puede tener una reserva `CONFIRMED` por viaje.
+
+        El cuerpo es opcional: sin cuerpo se reserva 1 plaza.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReserveRideRequest"
+      responses:
+        "201":
+          description: Reserva confirmada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Reserva confirmada
+        "400":
+          description: El valor de `seats` no es un entero mayor o igual a 1 (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: seats
+                    message: Debes reservar al menos 1 plaza
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            El conductor no puede reservar su propio viaje (`OWN_RIDE`), el pasajero superó
+            el límite de cancelaciones (`PASSENGER_CANCELLATION_LIMIT`, RN-38, con
+            `details.count` y `details.until`) o el token no es de sesión (`FORBIDDEN_SCOPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/RideNotFound"
+        "409":
+          description: |
+            No quedan plazas suficientes (`NO_SEATS_AVAILABLE`), el usuario ya tiene una
+            reserva confirmada en este viaje (`ALREADY_BOOKED`) o en otro
+            (`ACTIVE_BOOKING_EXISTS`: «Ya tienes una reserva activa. Cancélala para reservar
+            otro viaje.», RN-23) o el viaje ya no está
+            publicado o ya salió (`RIDE_NOT_AVAILABLE`). En los tres casos el frontend
+            debe refrescar el listado. También si el usuario aún no completó su perfil
+            (`PROFILE_INCOMPLETE`) o si su saldo no cubre el total (`INSUFFICIENT_CREDITS`:
+            «Saldo insuficiente: necesitas N créditos y tienes M.», con `details.required`
+            y `details.available`; el frontend ofrece «Recargar», RN-39).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: NO_SEATS_AVAILABLE
+                message: Este viaje ya no tiene asientos disponibles
+
+  /rides/{rideId}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags: [Rides]
+      operationId: cancelRide
+      summary: Cancelar mi viaje (conductor)
+      description: |
+        RN-26. El viaje debe estar `PUBLISHED` y faltar `minutos_limite_cancelacion` (30)
+        o más para la salida. En una transacción, el viaje pasa a `CANCELLED` y cada reserva
+        `CONFIRMED` a `CANCELLED`, con la devolución del 100 % de lo retenido (RN-40) y la
+        notificación `VIAJE_CANCELADO` a cada pasajero (RF-13, RN-32). El cuerpo es opcional.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RideCancelRequest"
+      responses:
+        "200":
+          description: Viaje cancelado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Viaje cancelado
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: El viaje no existe o es de otro conductor (`RIDE_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            El viaje ya no está publicado (`INVALID_STATUS`: «Este viaje ya no está
+            publicado») o ya pasó el plazo (`CANCELLATION_DEADLINE_PASSED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CANCELLATION_DEADLINE_PASSED
+                message: "Ya no puedes cancelar: faltan menos de 30 minutos para la salida. Si no puedes hacer el viaje, no lo inicies y se cancelará solo."
+
+  /rides/{rideId}/start:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags: [Rides]
+      operationId: startRide
+      summary: Iniciar mi viaje (conductor)
+      description: |
+        RN-43 y RN-46. Solo desde `minutos_inicio_anticipado` (15) antes hasta
+        `minutos_tolerancia_inicio` (30) después de la salida, y sin otro viaje en curso.
+        En una transacción, el viaje pasa a `IN_PROGRESS`, las reservas de
+        `boardedBookingIds` a `IN_RIDE` y el resto de las `CONFIRMED` a `NO_SHOW`. Sin
+        reservas se envía la lista vacía.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RideStartRequest"
+      responses:
+        "200":
+          description: Viaje iniciado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Viaje iniciado
+        "400":
+          description: |
+            Falta la lista, tiene un identificador inválido o una reserva que no es
+            `CONFIRMED` en este viaje (`VALIDATION_ERROR`: «Hay reservas que no pertenecen a
+            este viaje»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: El viaje no existe o es de otro conductor (`RIDE_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            El viaje ya no está publicado (`INVALID_STATUS`), está fuera de la ventana de
+            inicio (`START_WINDOW_CLOSED`: «Podrás iniciar el viaje desde las HH:mm» o «Ya
+            pasó el plazo para iniciar este viaje») o el conductor tiene otro viaje en curso
+            (`RIDE_IN_PROGRESS_EXISTS`: «Finaliza tu viaje en curso para iniciar este.»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /rides/{rideId}/finish:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags: [Rides]
+      operationId: finishRide
+      summary: Finalizar mi viaje (conductor)
+      description: |
+        RN-45 y RN-40. El viaje debe estar `IN_PROGRESS`. En una transacción pasa a
+        `COMPLETED`, sus reservas `IN_RIDE` a `COMPLETED`, y lo retenido de las reservas
+        `COMPLETED` y `NO_SHOW` se paga al conductor (un movimiento `RIDE_EARNING` por
+        reserva) y sale de los retenidos de cada pasajero.
+      responses:
+        "200":
+          description: Viaje completado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Viaje completado
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: El viaje no existe o es de otro conductor (`RIDE_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "El viaje no está en curso (`INVALID_STATUS`: «Este viaje no está en curso»)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /bookings/mine:
+    get:
+      tags: [Bookings]
+      operationId: listMyBookings
+      summary: Mis viajes como pasajero
+      description: |
+        RF-06 (P17, frames 17-A y 17-H). La reserva activa del pasajero (`CONFIRMED` o
+        `IN_RIDE`), las reservas que le cancelaron el conductor o el sistema en las últimas
+        24 h, de la más reciente a la más antigua, y sus cancelaciones en la ventana
+        (RN-38).
+      responses:
+        "200":
+          description: Reservas del pasajero.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MyBookings"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /bookings/{bookingId}/cancel:
+    parameters:
+      - name: bookingId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/ObjectId"
+    post:
+      tags: [Bookings]
+      operationId: cancelBooking
+      summary: Cancelar mi reserva (pasajero)
+      description: |
+        RN-25. La reserva debe estar `CONFIRMED` y faltar `minutos_limite_cancelacion` (30)
+        o más para la salida. En una transacción, la reserva pasa a `CANCELLED`, sus plazas
+        vuelven al viaje y lo retenido se devuelve al 100 % (movimiento `REFUND`, RN-40).
+        Una reserva anterior a la billetera no retuvo créditos: responde «Reserva
+        cancelada.» sin monto. En la misma transacción se crea la notificación
+        `RESERVA_CANCELADA` para el conductor (RF-13, RN-32).
+      responses:
+        "200":
+          description: Reserva cancelada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example:
+                message: Reserva cancelada. Te devolvimos 12 créditos.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: La reserva no existe o es de otro usuario (`BOOKING_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: BOOKING_NOT_FOUND
+                message: Reserva no encontrada
+        "409":
+          description: |
+            La reserva ya no está confirmada (`INVALID_STATUS`: «Esta reserva ya no está
+            confirmada») o ya pasó el plazo (`CANCELLATION_DEADLINE_PASSED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CANCELLATION_DEADLINE_PASSED
+                message: "Ya no puedes cancelar: faltan menos de 30 minutos para la salida"
+
+  /users/me/mode:
+    patch:
+      tags: [Users]
+      operationId: changeMyMode
+      summary: Cambiar de modo
+      description: |
+        Cambia solo la modalidad activa, después de que el usuario la confirmó en el modal
+        del perfil (RF-14, RN-48). Para pasar a `DRIVER` hace falta un vehículo `ACTIVE`, y
+        nadie cambia de modo con un viaje `IN_PROGRESS`, como conductor o como pasajero.
+        Pedir la modalidad que ya está activa no cambia nada y responde 200.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ModeChangeRequest"
+      responses:
+        "200":
+          description: Perfil con la modalidad nueva.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "400":
+          description: |
+            `activeMode` falta («La modalidad es obligatoria») o no es válida («La modalidad
+            no es válida») (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            «Registra un vehículo para usar la modalidad de conductor» (`VEHICLE_REQUIRED`),
+            o el token no es de sesión (`FORBIDDEN_SCOPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            «No puedes cambiar de modo durante un viaje en curso» (`TRIP_IN_PROGRESS`), o el
+            perfil sigue pendiente (`PROFILE_INCOMPLETE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRIP_IN_PROGRESS
+                message: No puedes cambiar de modo durante un viaje en curso
+
+  /users/me:
+    get:
+      tags: [Users]
+      operationId: getMyProfile
+      summary: Consultar mi perfil
+      description: |
+        Devuelve el perfil completo en una sola respuesta, incluido el vehículo si el
+        usuario es conductor y el viaje en curso que le impide cambiar de modo
+        (`tripInProgress`, RN-48). El saldo no forma parte del perfil: se consulta en
+        `GET /wallet`.
+      responses:
+        "200":
+          description: Perfil del usuario.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    put:
+      tags: [Users]
+      operationId: updateMyProfile
+      summary: Actualizar mis datos
+      description: |
+        Actualiza foto, nombres, apellidos, teléfono y asistencia de movilidad. Todos los
+        datos son obligatorios, incluida la foto, salvo la asistencia (RN-14, RN-17).
+
+        `mobilityAssistance` reemplaza la asistencia guardada; `null` (o ausente) la quita y
+        borra el tipo y la nota. Las reservas ya hechas conservan su copia (RN-21). Si el tipo
+        y la nota no cambian, se conserva la fecha del consentimiento anterior.
+
+        `activeMode` es opcional: P15 ya no muestra la modalidad, que se cambia con
+        `PATCH /users/me/mode` (RN-48). Si llega, se valida igual que allí.
+
+        El correo no es editable: si llega en el cuerpo, se ignora. El documento de
+        identidad (`documentType` y `documentNumber`) se registra una sola vez: es
+        obligatorio mientras el usuario no tenga uno y, una vez guardado, ya no se puede
+        modificar (si llega en el cuerpo, se ignora). El teléfono sí se puede cambiar
+        siempre.
+
+        Si cambia el nombre, el backend actualiza la copia del conductor en sus viajes
+        `PUBLISHED` o `IN_PROGRESS`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserUpdateRequest"
+      responses:
+        "200":
+          description: Perfil actualizado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "400":
+          description: |
+            Datos personales inválidos (`VALIDATION_ERROR`; `errors` detalla cada campo) o
+            foto inexistente, de otro usuario o de otro propósito
+            (`INVALID_FILE_REFERENCE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: VALIDATION_ERROR
+                message: Revisa los datos enviados
+                errors:
+                  - field: phone
+                    message: El teléfono debe tener el formato +51 seguido de 9 dígitos
+                  - field: firstName
+                    message: Los nombres son obligatorios
+                  - field: documentNumber
+                    message: El DNI debe tener 8 dígitos
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            `activeMode` es `DRIVER` pero el usuario no tiene un vehículo `ACTIVE`
+            (`VEHICLE_REQUIRED`), o el token no es de sesión (`FORBIDDEN_SCOPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            El usuario aún no completó su perfil (`PROFILE_INCOMPLETE`), o `activeMode`
+            cambia la modalidad durante un viaje en curso (`TRIP_IN_PROGRESS`, RN-48).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: PROFILE_INCOMPLETE
+                message: Completa tu perfil antes de actualizar tus datos
+
+  /wallet:
+    get:
+      tags: [Wallet]
+      operationId: getWallet
+      summary: Mi billetera
+      description: |
+        RF-11 (P21). Saldo disponible, retenido en reservas activas y retirable (RN-42:
+        mín(disponible, Σ `RIDE_EARNING` − Σ retiros no rechazados)). `heldBooking` es la
+        reserva que explica lo retenido, `pendingWithdrawal` el retiro en proceso y
+        `lastYapePhone` el celular del último retiro, para precargar el formulario.
+      responses:
+        "200":
+          description: Billetera del usuario.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Wallet"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /wallet/movements:
+    get:
+      tags: [Wallet]
+      operationId: listWalletMovements
+      summary: Movimientos de mi billetera
+      description: RF-11. Del más reciente al más antiguo, 20 por página.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+      responses:
+        "200":
+          description: Página de movimientos.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MovementPage"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /wallet/top-ups:
+    post:
+      tags: [Wallet]
+      operationId: topUpWallet
+      summary: Recargar créditos (simulado)
+      description: |
+        RN-41. Recarga simulada con Yape: el código de operación no se verifica. En una
+        transacción crea el pago `APROBADO`, el movimiento `TOP_UP` y sube el saldo,
+        1 crédito por sol.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TopUpRequest"
+      responses:
+        "201":
+          description: Recarga aprobada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUp"
+        "400":
+          description: |
+            `VALIDATION_ERROR` en `amount` («Elige un monto entre S/ 5 y S/ 200.») o en
+            `operationCode` («El código de operación tiene de 6 a 12 dígitos.»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            El código ya se usó (`OPERATION_CODE_ALREADY_USED`: «Este código de operación ya
+            fue registrado») o el perfil está incompleto (`PROFILE_INCOMPLETE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: OPERATION_CODE_ALREADY_USED
+                message: Este código de operación ya fue registrado
+
+  /wallet/withdrawals:
+    post:
+      tags: [Wallet]
+      operationId: requestWithdrawal
+      summary: Solicitar un retiro a Yape (conductor)
+      description: |
+        RN-42. En una transacción crea el retiro `PENDING` y el movimiento `WITHDRAWAL`, que
+        descuenta el saldo. Un operador lo marca `PAGADO` o `RECHAZADO` en la base de datos;
+        si lo rechaza, un job devuelve los créditos en ≤ 1 min (movimiento
+        `WITHDRAWAL_REVERSAL`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WithdrawalRequest"
+      responses:
+        "201":
+          description: Retiro en proceso.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Withdrawal"
+        "400":
+          description: |
+            `VALIDATION_ERROR` en `amount` («El retiro mínimo es de 10 créditos.» o «Solo
+            puedes retirar hasta N créditos (lo que ganaste como conductor)») o en `yapePhone`
+            («Ingresa un celular de 9 dígitos que empiece con 9.»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            El usuario no es conductor (`DRIVER_ROLE_REQUIRED`: «Solo los conductores pueden
+            retirar créditos») o el token no es de sesión (`FORBIDDEN_SCOPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "Ya hay un retiro pendiente (`WITHDRAWAL_PENDING`: «Ya tienes un retiro pendiente»)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /history:
+    get:
+      tags: [History]
+      operationId: getHistory
+      summary: Mi historial de viajes
+      description: |
+        RF-09 (P19), RN-50. Como pasajero (`role=PASSENGER`), las reservas `COMPLETADA`,
+        `CANCELADA` y `NO_SE_PRESENTO`; como conductor (`role=DRIVER`), los viajes `COMPLETADO`
+        y `CANCELADO`. Del más reciente al más antiguo por hora de salida, 20 por página, sin
+        límite de antigüedad. `role` es un filtro, no el modo activo (RN-48). Nunca incluye la
+        asistencia de movilidad (RN-22) ni comentarios de calificaciones.
+      parameters:
+        - name: role
+          in: query
+          required: true
+          schema: { type: string, enum: [PASSENGER, DRIVER] }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+      responses:
+        "200":
+          description: Página del historial.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HistoryPage"
+        "400":
+          description: "`VALIDATION_ERROR` en `role` («El rol debe ser PASSENGER o DRIVER»)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /ratings/rides/{rideId}:
+    get:
+      tags: [Ratings]
+      operationId: getRatingContext
+      summary: Qué puedo calificar en un viaje
+      description: |
+        RF-10 (P20). El resumen del viaje, el rol del usuario en él, el plazo (`deadline` =
+        `fecha_fin` + `dias_para_calificar`, 24 h) y las personas que califica: el pasajero
+        con reserva `COMPLETADA`, a su conductor; el conductor, a cada pasajero `COMPLETADA`.
+        `rated` marca a quien ya calificó. Con el plazo vencido responde 200 con `open: false`
+        (frame 20-D). No incluye la calificación actual de las personas.
+      parameters:
+        - $ref: "#/components/parameters/RideId"
+      responses:
+        "200":
+          description: Contexto para calificar.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RatingContext"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            El viaje no está completado o el usuario no lo hizo (`RATING_NOT_ALLOWED`: «Solo
+            pueden calificar quienes hicieron el viaje»), o el token no es de sesión
+            (`FORBIDDEN_SCOPE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/RideNotFound"
+
+  /ratings:
+    post:
+      tags: [Ratings]
+      operationId: createRating
+      summary: Calificar a una persona del viaje
+      description: |
+        RF-10, RN-47 (secuencia 8.4). Una calificación por petición. `bookingId` es la reserva
+        del pasajero: si el autor es ese pasajero califica al conductor; si es el conductor,
+        califica a ese pasajero. En una transacción se inserta la calificación y se recalcula
+        `usuarios.calificacion` del calificado (promedio a un decimal y cantidad); después se
+        copia en sus viajes activos. No se edita ni se borra. El comentario solo se devuelve
+        a su autor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RatingRequest"
+      responses:
+        "201":
+          description: Calificación registrada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RideRating"
+        "400":
+          description: |
+            `VALIDATION_ERROR` en `score` («Toca una estrella para calificar» o «Elige de 1 a 5
+            estrellas»), `comment` («El comentario admite hasta 200 caracteres») o `bookingId`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            La reserva no existe, no es `COMPLETADA`, el viaje no está `COMPLETADO` o el usuario
+            no es su pasajero ni su conductor (`RATING_NOT_ALLOWED`: «Solo pueden calificar
+            quienes hicieron el viaje»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            Pasaron 24 h desde el fin del viaje (`RATING_WINDOW_CLOSED`: «El plazo para
+            calificar este viaje terminó») o ya calificó a esa persona en este viaje
+            (`ALREADY_RATED`: «Ya calificaste a esta persona en este viaje»).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      operationId: getNotifications
+      summary: Mi bandeja de notificaciones
+      description: |
+        RF-13 (P18). Las 50 más recientes, de la más nueva a la más antigua, y el total de no
+        leídas. Las notificaciones se borran solas a los 30 días (RN-34, índice TTL).
+      responses:
+        "200":
+          description: Bandeja del usuario.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationInbox"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /notifications/unread-count:
+    get:
+      tags: [Notifications]
+      operationId: getUnreadNotificationCount
+      summary: Número de notificaciones sin leer
+      description: |
+        Contador de la campana (RF-13). Se pide al abrir la app; después lo mantiene al día
+        el stream `GET /notifications/stream`.
+      responses:
+        "200":
+          description: Contador.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnreadCount"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /notifications/{notificationId}/read:
+    parameters:
+      - name: notificationId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/ObjectId"
+    post:
+      tags: [Notifications]
+      operationId: markNotificationRead
+      summary: Marcar una notificación como leída
+      description: |
+        Al tocarla en la bandeja o en el aviso (RF-13). Marcar una que ya estaba leída no es
+        error. Devuelve el contador actualizado.
+      responses:
+        "200":
+          description: Contador después de marcarla.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnreadCount"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: La notificación no existe o es de otro usuario (`NOTIFICATION_NOT_FOUND`, RN-34).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: NOTIFICATION_NOT_FOUND
+                message: Notificación no encontrada
+
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      operationId: markAllNotificationsRead
+      summary: Marcar todas como leídas
+      description: Botón «Marcar todas como leídas» de P18. Siempre devuelve `unreadCount` 0.
+      responses:
+        "200":
+          description: Contador en 0.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnreadCount"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /notifications/stream:
+    get:
+      tags: [Notifications]
+      operationId: streamNotifications
+      summary: Notificaciones en tiempo real (Server-Sent Events)
+      description: |
+        RF-13 y RNF-16. Conexión `text/event-stream` que queda abierta mientras la app está
+        en uso. El token va en `Authorization: Bearer`, como en el resto de la API: el
+        cliente lo abre con `fetch`, porque `EventSource` no permite enviar headers.
+
+        Eventos:
+        - `unread-count` — `{ "unreadCount": 3 }`. Al conectar (sirve para ponerse al día
+          después de reconectar) y cada vez que cambian las leídas, también desde otro
+          dispositivo.
+        - `notification` — `{ "notification": Notification, "unreadCount": 4 }`. Con cada
+          notificación nueva del usuario, solo después de que se confirma la transacción
+          que la creó (RN-32).
+        - Un comentario `: ping` cada 25 s mantiene viva la conexión.
+
+        El servidor sugiere reconectar a los 3 s (`retry: 3000`) y cierra la conexión
+        cuando vence el token o a los 30 min; el cliente se reconecta con el token vigente.
+        Cada instancia del backend recibe los cambios de la colección `notificaciones` con
+        un Change Stream de MongoDB, así que funciona con varias instancias (RNF-10).
+      responses:
+        "200":
+          description: Stream de eventos.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                retry:3000
+                event:unread-count
+                data:{"unreadCount":2}
+
+                event:notification
+                data:{"notification":{"id":"6705a1f0c3d4e5f600000c01","type":"NUEVA_RESERVA","title":"Nueva reserva","message":"Valeria R. reservó 1 plaza(s) en tu viaje del 09/10 08:30.","assistance":"Necesita asistencia: Silla de ruedas.","rideId":"6705a1f0c3d4e5f600000501","bookingId":"6705a1f0c3d4e5f600000601","read":false,"createdAt":"2026-10-08T21:15:00Z"},"unreadCount":3}
+
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT con el claim `scope` (`REGISTRATION`, `PRE_AUTH` o `SESSION`). Salvo que el
+        endpoint indique otra cosa, se exige `SESSION`.
+
+  parameters:
+    RideId:
+      name: rideId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/ObjectId"
+
+  responses:
+    Unauthorized:
+      description: Falta el token, es inválido o expiró (`UNAUTHORIZED`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: UNAUTHORIZED
+            message: Tu sesión expiró. Vuelve a iniciar sesión.
+    Forbidden:
+      description: El token es válido, pero su `scope` no admite este endpoint (`FORBIDDEN_SCOPE`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: FORBIDDEN_SCOPE
+            message: No tienes permiso para realizar esta acción
+    ValidationError:
+      description: Datos inválidos (`VALIDATION_ERROR`), con el detalle por campo en `errors`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RideNotFound:
+      description: El viaje no existe (`RIDE_NOT_FOUND`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: RIDE_NOT_FOUND
+            message: Viaje no encontrado
+
+  schemas:
+    # ---------------------------------------------------------------- Comunes
+    ObjectId:
+      type: string
+      pattern: "^[0-9a-f]{24}$"
+      description: Identificador de MongoDB (ObjectId) como cadena.
+      example: 6705a1f0c3d4e5f600000501
+
+    Message:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: |
+            Código estable del error. Valores: `VALIDATION_ERROR`, `UNAUTHORIZED`,
+            `FORBIDDEN_SCOPE`, `INVALID_CREDENTIALS`, `ACCOUNT_BLOCKED`,
+            `EMAIL_ALREADY_REGISTERED`, `INVALID_CATALOG_REFERENCE`, `PROFILE_INCOMPLETE`,
+            `INVALID_FILE_REFERENCE`, `FILE_TOO_LARGE`, `UNSUPPORTED_FILE_TYPE`,
+            `OTP_INVALID`, `OTP_EXPIRED`, `OTP_ATTEMPTS_EXCEEDED`, `OTP_RESEND_TOO_SOON`,
+            `PLATE_ALREADY_REGISTERED`, `VEHICLE_ALREADY_REGISTERED`, `VEHICLE_NOT_FOUND`,
+            `SOAT_NOT_VALID`, `SOAT_EXPIRES_BEFORE_DEPARTURE`, `DRIVER_CANCELLATION_LIMIT`,
+            `VEHICLE_REQUIRED`, `RIDE_NOT_FOUND`, `RIDE_NOT_AVAILABLE`,
+            `NO_SEATS_AVAILABLE`, `ALREADY_BOOKED`, `ACTIVE_BOOKING_EXISTS`,
+            `PASSENGER_CANCELLATION_LIMIT`, `OWN_RIDE`, `BOOKING_NOT_FOUND`,
+            `INVALID_STATUS`, `CANCELLATION_DEADLINE_PASSED`, `START_WINDOW_CLOSED`,
+            `RIDE_IN_PROGRESS_EXISTS`, `TRIP_IN_PROGRESS`, `INSUFFICIENT_CREDITS`, `OPERATION_CODE_ALREADY_USED`,
+            `WITHDRAWAL_PENDING`, `DRIVER_ROLE_REQUIRED`, `RATING_NOT_ALLOWED`,
+            `RATING_WINDOW_CLOSED`, `ALREADY_RATED`, `NOTIFICATION_NOT_FOUND`, `INTERNAL_ERROR`.
+
+            Una ruta o un método que no existe responde con el nombre del estado HTTP
+            (`NOT_FOUND`, `METHOD_NOT_ALLOWED`) y el mensaje `La solicitud no es válida`.
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          description: |
+            Mensaje en español, apto para mostrarse al usuario. Con `VALIDATION_ERROR` y
+            `errors` es siempre el mensaje general `Revisa los datos enviados`: el detalle
+            de cada campo va en `errors`.
+        errors:
+          type: array
+          description: |
+            Errores por campo, uno por cada campo o parámetro inválido. Solo con
+            `VALIDATION_ERROR`.
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+                description: Nombre del campo; con notación de punto si está anidado (`origin.location.lat`).
+              message:
+                type: string
+        details:
+          type: object
+          description: |
+            Datos adicionales de algunos errores: `attemptsLeft` en `OTP_INVALID`,
+            `retryAfter` (segundos) en `OTP_RESEND_TOO_SOON` y `required` y `available` en
+            `INSUFFICIENT_CREDITS`.
+          additionalProperties: true
+
+    NamedRef:
+      type: object
+      description: Copia del `id` y el `name` de un documento de otra colección.
+      required: [id, name]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        name:
+          type: string
+
+    GeoPoint:
+      type: object
+      required: [lat, lng]
+      properties:
+        lat:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          example: -8.0975
+        lng:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          example: -79.0353
+
+    Place:
+      type: object
+      description: Punto de una ruta o dirección (`etiqueta`, `direccion`, `ubicacion`).
+      required: [label, location]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: Universidad Tecnológica del Perú
+        address:
+          type: [string, "null"]
+          maxLength: 160
+          example: Sede Trujillo, Av. Nicolás de Piérola
+        location:
+          $ref: "#/components/schemas/GeoPoint"
+
+    Rating:
+      type: object
+      description: |
+        Promedio de estrellas recibidas (a un decimal) y cantidad. Se recalcula con cada
+        calificación (RN-47); sin calificaciones es `null` y la app muestra «Nuevo».
+      required: [average, count]
+      properties:
+        average:
+          type: number
+          minimum: 0
+          maximum: 5
+          example: 4.9
+        count:
+          type: integer
+          minimum: 0
+          example: 120
+
+    # --------------------------------------------------------------- Archivos
+    FilePurpose:
+      type: string
+      enum: [PROFILE_PHOTO, VEHICLE_PHOTO, SOAT_PHOTO]
+      description: En MongoDB, `FOTO_PERFIL`, `FOTO_VEHICULO` y `FOTO_SOAT`.
+
+    FileUploadRequest:
+      type: object
+      required: [file, purpose]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Imagen JPG o PNG de hasta 5 MB.
+        purpose:
+          $ref: "#/components/schemas/FilePurpose"
+
+    UploadedFile:
+      type: object
+      description: Colección `archivos`.
+      required: [id, url, purpose, mimeType, sizeBytes]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        url:
+          type: string
+          description: Ruta pública de la imagen.
+          example: /uploads/perfiles/6705a1f0c3d4e5f600000903.jpg
+        purpose:
+          $ref: "#/components/schemas/FilePurpose"
+        mimeType:
+          type: string
+          enum: [image/jpeg, image/png]
+        sizeBytes:
+          type: integer
+          example: 184320
+
+    PhotoFileId:
+      allOf:
+        - $ref: "#/components/schemas/ObjectId"
+      description: |
+        `id` devuelto por `POST /files`. La imagen debe ser del usuario autenticado y del
+        propósito que corresponde al formulario.
+
+    UtpEmail:
+      type: string
+      format: email
+      maxLength: 254
+      pattern: '^[A-Za-z0-9._%+-]+@utp\.edu\.pe$'
+      description: Correo institucional del dominio `utp.edu.pe` (RN-01, RN-02). Se guarda en minúsculas.
+      example: valeria.rodriguez@utp.edu.pe
+
+    PersonName:
+      type: string
+      minLength: 1
+      maxLength: 60
+      pattern: '\p{L}'
+      description: Debe contener al menos una letra (RN-05).
+
+    DocumentType:
+      type: string
+      enum: [DNI, CE]
+      description: Documento nacional de identidad o carné de extranjería.
+
+    # ------------------------------------------------------------------- Auth
+    AuthToken:
+      type: object
+      required: [token, scope, expiresIn]
+      properties:
+        token:
+          type: string
+          description: "JWT que se envía en `Authorization: Bearer`."
+        scope:
+          type: string
+          enum: [REGISTRATION, PRE_AUTH, SESSION]
+        expiresIn:
+          type: integer
+          description: Segundos de validez del token.
+          example: 900
+
+    OtpInfo:
+      type: object
+      description: Estado del código OTP vigente, para el contador de la pantalla de verificación.
+      required: [expiresIn, resendAfter, attemptsLeft]
+      properties:
+        expiresIn:
+          type: integer
+          description: Segundos hasta que expira el código (5 minutos al emitirlo).
+          example: 300
+        resendAfter:
+          type: integer
+          description: Segundos que faltan para poder reenviarlo (45 al emitirlo).
+          example: 45
+        attemptsLeft:
+          type: integer
+          minimum: 0
+          maximum: 3
+          example: 3
+
+    RegisterRequest:
+      type: object
+      required: [email, password, acceptedTerms]
+      properties:
+        email:
+          $ref: "#/components/schemas/UtpEmail"
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+          pattern: '^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$'
+          description: Mínimo 8 caracteres, con letras, números y símbolos (RN-03).
+        acceptedTerms:
+          type: boolean
+          const: true
+          description: Debe ser `true`; el backend guarda la fecha de aceptación.
+
+    RegisterResponse:
+      allOf:
+        - $ref: "#/components/schemas/AuthToken"
+        - type: object
+          required: [user]
+          properties:
+            user:
+              $ref: "#/components/schemas/SessionUser"
+      description: Token con `scope` `REGISTRATION`; el usuario queda en `PROFILE_PENDING`.
+
+    CompleteProfileRequest:
+      type: object
+      required: [photoFileId, firstName, lastName, departmentId, districtId, campusId]
+      properties:
+        photoFileId:
+          $ref: "#/components/schemas/PhotoFileId"
+        firstName:
+          allOf:
+            - $ref: "#/components/schemas/PersonName"
+          example: Valeria Andrea
+        lastName:
+          allOf:
+            - $ref: "#/components/schemas/PersonName"
+          example: Rodríguez Paredes
+        departmentId:
+          $ref: "#/components/schemas/ObjectId"
+        districtId:
+          $ref: "#/components/schemas/ObjectId"
+        campusId:
+          $ref: "#/components/schemas/ObjectId"
+        mobilityAssistance:
+          allOf:
+            - $ref: "#/components/schemas/MobilityAssistanceRequest"
+          description: |
+            Opcional (RN-04). Si no llega, el usuario no declaró ninguna; repetir este paso sin
+            ella no borra la que ya tenga.
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          $ref: "#/components/schemas/UtpEmail"
+        password:
+          type: string
+          format: password
+
+    LoginResponse:
+      allOf:
+        - $ref: "#/components/schemas/AuthToken"
+        - type: object
+          properties:
+            otp:
+              $ref: "#/components/schemas/OtpInfo"
+              description: Solo con `scope` `PRE_AUTH` (primer login de la cuenta).
+            user:
+              $ref: "#/components/schemas/SessionUser"
+              description: Solo con `scope` `SESSION` (logins siguientes, sin OTP).
+      description: |
+        Token `PRE_AUTH` con `otp` en el primer login de la cuenta, o token `SESSION` con
+        `user` en los siguientes (RN-35).
+
+    VerifyCodeRequest:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          pattern: '^\d{6}$'
+          example: "482913"
+
+    VerifyCodeResponse:
+      allOf:
+        - $ref: "#/components/schemas/AuthToken"
+        - type: object
+          required: [user]
+          properties:
+            user:
+              $ref: "#/components/schemas/SessionUser"
+      description: Token con `scope` `SESSION`.
+
+    ResendCodeResponse:
+      type: object
+      required: [message, otp]
+      properties:
+        message:
+          type: string
+          example: Código reenviado correctamente
+        otp:
+          $ref: "#/components/schemas/OtpInfo"
+
+    SessionUser:
+      type: object
+      description: Datos mínimos del usuario para que el frontend decida a dónde navegar.
+      required:
+        [id, email, firstName, lastName, photoUrl, roles, activeMode, status]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        email:
+          type: string
+          format: email
+        firstName:
+          type: [string, "null"]
+          description: "`null` mientras el perfil está pendiente."
+        lastName:
+          type: [string, "null"]
+        photoUrl:
+          type: [string, "null"]
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+        activeMode:
+          oneOf:
+            - $ref: "#/components/schemas/Role"
+            - type: "null"
+        status:
+          $ref: "#/components/schemas/UserStatus"
+
+    # --------------------------------------------------------------- Catálogos
+    Department:
+      type: object
+      description: Colección `departamentos`.
+      required: [id, code, name]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        code:
+          type: string
+          description: Ubigeo del departamento.
+          example: "13"
+        name:
+          type: string
+          example: La Libertad
+
+    District:
+      type: object
+      description: Colección `distritos`.
+      required: [id, code, name]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        code:
+          type: string
+          description: Ubigeo del distrito.
+          example: "130101"
+        name:
+          type: string
+          example: Trujillo
+
+    Campus:
+      type: object
+      description: |
+        Colección `sedes`. `address` y `location` los usa «Publicar viaje»: la sede es el
+        destino en `TO_CAMPUS` y el origen en `TO_HOME`.
+      required: [id, name, city, address, location]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        name:
+          type: string
+          example: UTP Sede Trujillo
+        city:
+          type: [string, "null"]
+          description: Etiqueta del dashboard (RN-49), el nombre del distrito de la sede (`sedes.distrito.nombre`).
+          example: Trujillo
+        address:
+          type: [string, "null"]
+          example: Av. Nicolás de Piérola 1221, Trujillo
+        location:
+          oneOf:
+            - $ref: "#/components/schemas/GeoPoint"
+            - type: "null"
+          description: "`null` si la sede no tiene ubicación registrada."
+
+    # ---------------------------------------------------------------- Usuario
+    Role:
+      type: string
+      enum: [PASSENGER, DRIVER]
+      description: En MongoDB, `PASAJERO` y `CONDUCTOR`.
+
+    UserStatus:
+      type: string
+      enum: [PROFILE_PENDING, ACTIVE, BLOCKED]
+      description: En MongoDB, `PERFIL_PENDIENTE`, `ACTIVO` y `BLOQUEADO`.
+
+    UserProfile:
+      type: object
+      description: |
+        Colección `usuarios`. Nunca incluye `contrasena_hash`. `saldo_creditos` no se
+        expone en este alcance.
+      required:
+        - id
+        - email
+        - firstName
+        - lastName
+        - phone
+        - documentType
+        - documentNumber
+        - photoUrl
+        - department
+        - district
+        - campus
+        - homeAddress
+        - roles
+        - activeMode
+        - status
+        - vehicle
+        - stats
+        - rating
+        - createdAt
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        email:
+          type: string
+          format: email
+          description: No editable.
+        firstName:
+          type: string
+          example: Carlos Alberto
+        lastName:
+          type: string
+          example: Mendoza Ruiz
+        phone:
+          type: [string, "null"]
+          description: "`null` hasta que el usuario lo registra en «Actualizar datos»."
+          example: "+51987654321"
+        documentType:
+          oneOf:
+            - $ref: "#/components/schemas/DocumentType"
+            - type: "null"
+          description: "`null` hasta que el usuario registra su documento en «Actualizar datos»."
+        documentNumber:
+          type: [string, "null"]
+          description: |
+            `null` hasta que el usuario lo registra en «Actualizar datos». Una vez
+            guardado, no es editable.
+          example: "45678912"
+        photoUrl:
+          type: [string, "null"]
+          description: |
+            Foto de perfil; es obligatoria desde «Completar perfil». Llega como `null`
+            mientras `POST /files` no esté implementado.
+          example: /uploads/perfiles/6705a1f0c3d4e5f600000903.jpg
+        department:
+          $ref: "#/components/schemas/NamedRef"
+        district:
+          $ref: "#/components/schemas/NamedRef"
+        campus:
+          $ref: "#/components/schemas/UserCampus"
+        homeAddress:
+          oneOf:
+            - $ref: "#/components/schemas/Place"
+            - type: "null"
+          description: Dirección de residencia (`direccion_residencia`).
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+          example: [PASSENGER, DRIVER]
+        activeMode:
+          $ref: "#/components/schemas/Role"
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        vehicle:
+          oneOf:
+            - $ref: "#/components/schemas/Vehicle"
+            - type: "null"
+          description: "`null` si el usuario no es conductor."
+        stats:
+          $ref: "#/components/schemas/UserStats"
+        rating:
+          oneOf:
+            - $ref: "#/components/schemas/Rating"
+            - type: "null"
+        createdAt:
+          type: string
+          format: date-time
+        cancellationBlock:
+          oneOf:
+            - $ref: "#/components/schemas/CancellationBlock"
+            - type: "null"
+          description: |
+            Solo en `GET /users/me`. `null` si el usuario no tiene vehículo o no superó el
+            límite de cancelaciones (RN-30). «Publicar viaje» lo usa para bloquearse desde la
+            entrada (P11, frame 11-C).
+        mobilityAssistance:
+          oneOf:
+            - $ref: "#/components/schemas/MobilityAssistance"
+            - type: "null"
+          description: |
+            Solo en el perfil propio. `null` si no la declaró. Se edita con `PUT /users/me`
+            (P15) y se declara al completar el perfil (P04).
+        tripInProgress:
+          oneOf:
+            - $ref: "#/components/schemas/TripInProgress"
+            - type: "null"
+          description: |
+            Viaje `IN_PROGRESS` que el usuario conduce o en el que viaja con su reserva
+            `IN_RIDE`; `null` si no hay. Mientras exista no puede cambiar de modo (RN-48):
+            el perfil abre el aviso 14-D en lugar de la confirmación.
+
+    TripInProgress:
+      type: object
+      required: [rideId, role, origin, destination, startedAt]
+      properties:
+        rideId:
+          type: string
+        role:
+          type: string
+          enum: [DRIVER, PASSENGER]
+          description: "`DRIVER` si conduce el viaje, `PASSENGER` si viaja en él."
+        origin:
+          type: [string, "null"]
+          example: Campus UTP Trujillo
+        destination:
+          type: [string, "null"]
+          example: Urb. El Golf, Víctor Larco
+        startedAt:
+          type: [string, "null"]
+          format: date-time
+          description: Hora real de inicio («Salió 14:20»).
+        driver:
+          description: Copia del conductor en el viaje (13-E muestra «Carlos M. · Toyota Yaris blanco»).
+          oneOf:
+            - type: object
+              required: [name, photoUrl]
+              properties:
+                name:
+                  type: string
+                  example: Carlos M.
+                photoUrl:
+                  type: [string, "null"]
+            - type: "null"
+        vehicle:
+          oneOf:
+            - type: object
+              required: [brand, model, color]
+              properties:
+                brand:
+                  type: string
+                  example: Toyota
+                model:
+                  type: string
+                  example: Yaris
+                color:
+                  type: string
+                  example: Blanco
+            - type: "null"
+
+    MobilityAssistance:
+      type: object
+      description: |
+        Necesidad de asistencia de movilidad (RN-17). Dato sensible: solo se devuelve en el
+        perfil propio y nunca lleva la fecha de consentimiento (RN-22, RNF-13).
+      required: [type, note]
+      properties:
+        type:
+          type: string
+          enum: [WHEELCHAIR, CRUTCHES_OR_WALKER, OTHER]
+          description: «Silla de ruedas», «Muletas o andador» u «Otra».
+        note:
+          type: [string, "null"]
+          maxLength: 120
+
+    MobilityAssistanceRequest:
+      type: object
+      description: |
+        Necesidad de asistencia que declara el usuario en P04 y P15 (RN-17). Solo se guarda con
+        el consentimiento «Autorizo compartir esta información con los conductores de los
+        viajes que reserve». Errores (`VALIDATION_ERROR`, campo `mobilityAssistance.*`):
+        «Elige el tipo de asistencia», «La nota debe tener como máximo 120 caracteres» y
+        «Para guardar tu asistencia debes autorizar compartirla, o apaga la opción.».
+      required: [type, consent]
+      properties:
+        type:
+          type: string
+          enum: [WHEELCHAIR, CRUTCHES_OR_WALKER, OTHER]
+        note:
+          type: [string, "null"]
+          maxLength: 120
+          description: Opcional; una nota vacía equivale a no enviarla.
+          example: Silla plegable, puedo pasar al asiento solo.
+        consent:
+          type: boolean
+          const: true
+
+    ModeChangeRequest:
+      type: object
+      required: [activeMode]
+      properties:
+        activeMode:
+          type: string
+          enum: [PASSENGER, DRIVER]
+
+    CancellationBlock:
+      type: object
+      required: [count, until]
+      properties:
+        count:
+          type: integer
+          description: Viajes cancelados por el conductor o por el sistema dentro de la ventana.
+          example: 10
+        until:
+          type: string
+          format: date-time
+          description: Desde cuándo podrá publicar de nuevo.
+
+    UserCampus:
+      type: object
+      description: Copia de la sede dentro del usuario.
+      required: [id, name, address]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        name:
+          type: string
+          example: UTP Sede Trujillo
+        address:
+          type: string
+          example: Av. Nicolás de Piérola 1221, Trujillo
+
+    UserStats:
+      type: object
+      description: Campo `estadisticas`. Empieza en cero.
+      required: [trips, compliance, co2SavedKg]
+      properties:
+        trips:
+          type: integer
+          minimum: 0
+          example: 342
+        compliance:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Porcentaje de cumplimiento.
+          example: 99
+        co2SavedKg:
+          type: number
+          minimum: 0
+          example: 128
+
+    UserUpdateRequest:
+      type: object
+      required: [firstName, lastName, phone]
+      properties:
+        photoFileId:
+          allOf:
+            - $ref: "#/components/schemas/PhotoFileId"
+          description: Foto nueva. Si no se envía, se conserva la foto actual.
+        firstName:
+          $ref: "#/components/schemas/PersonName"
+        lastName:
+          $ref: "#/components/schemas/PersonName"
+        documentType:
+          allOf:
+            - $ref: "#/components/schemas/DocumentType"
+          description: |
+            Obligatorio mientras el usuario no tenga documento registrado. Después se
+            ignora.
+        documentNumber:
+          type: string
+          pattern: '^[A-Za-z0-9]{8,12}$'
+          description: |
+            Obligatorio mientras el usuario no tenga documento registrado; después se
+            ignora. Un DNI tiene exactamente 8 dígitos; un CE, entre 8 y 12 caracteres
+            alfanuméricos.
+          example: "72345678"
+        phone:
+          type: string
+          pattern: '^\+51\d{9}$'
+          description: Celular peruano en formato E.164.
+          example: "+51987654321"
+        activeMode:
+          allOf:
+            - $ref: "#/components/schemas/Role"
+          description: Opcional; si no llega, se conserva la modalidad actual.
+        mobilityAssistance:
+          oneOf:
+            - $ref: "#/components/schemas/MobilityAssistanceRequest"
+            - type: "null"
+          description: "`null` o ausente quita la asistencia guardada (RN-17)."
+
+    # --------------------------------------------------------------- Vehículo
+    VehicleType:
+      type: string
+      enum: [SEDAN, HATCHBACK, SUV, VAN, MOTORCYCLE]
+      description: En MongoDB, `MOTORCYCLE` es `MOTO`; el resto se llama igual.
+
+    VehicleStatus:
+      type: string
+      enum: [ACTIVE, INACTIVE]
+      description: En MongoDB, `ACTIVO` e `INACTIVO`.
+
+    Vehicle:
+      type: object
+      description: Campo embebido `usuarios.vehiculo`.
+      required:
+        - plate
+        - type
+        - brand
+        - model
+        - color
+        - year
+        - seats
+        - ownerDni
+        - isOwner
+        - status
+        - photoUrl
+        - registeredAt
+      properties:
+        plate:
+          type: string
+          example: ABC-123
+        type:
+          $ref: "#/components/schemas/VehicleType"
+        brand:
+          type: string
+          example: Toyota
+        model:
+          type: string
+          example: Yaris
+        color:
+          type: string
+          example: Blanco
+        year:
+          type: integer
+          example: 2021
+        seats:
+          type: integer
+          description: Plazas que el conductor comparte, sin contar la suya.
+          example: 3
+        ownerDni:
+          type: [string, "null"]
+          description: "`null` si el vehículo se registró desde «Actualizar vehículo» sin DNI del propietario."
+          example: "45678912"
+        isOwner:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/VehicleStatus"
+        photoUrl:
+          type: [string, "null"]
+          description: "`null` si el vehículo se registró sin foto (es opcional en el registro, RN-06)."
+        registeredAt:
+          type: string
+          format: date-time
+        accessibility:
+          $ref: "#/components/schemas/VehicleAccessibility"
+        soat:
+          oneOf:
+            - $ref: "#/components/schemas/Soat"
+            - type: "null"
+          description: "`null` si el conductor todavía no declaró su SOAT."
+
+    VehicleAccessibility:
+      type: object
+      description: |
+        Checks de accesibilidad (RN-18). El vehículo es apto para movilidad reducida si
+        `wheelchair` es `true`. En la respuesta siempre llegan los dos; en la solicitud
+        los que no se envían valen `false`. Una moto no puede marcar ninguno.
+      properties:
+        wheelchair:
+          type: boolean
+          description: «Puedo llevar una silla de ruedas plegable» (`silla_ruedas` en MongoDB).
+          example: true
+        boardingAssistance:
+          type: boolean
+          description: Segundo check de RN-18 (`ayuda_abordaje` en MongoDB).
+          example: false
+
+    Soat:
+      type: object
+      description: SOAT declarado por el conductor (RN-36). Las fechas son días de Perú.
+      required: [insurer, policyNumber, startDate, endDate, photoUrl, declaredAt]
+      properties:
+        insurer:
+          type: string
+          example: Rímac Seguros
+        policyNumber:
+          type: string
+          example: 2401-123456
+        startDate:
+          type: string
+          format: date
+          example: "2026-03-15"
+        endDate:
+          type: string
+          format: date
+          example: "2027-03-15"
+        photoUrl:
+          type: [string, "null"]
+          description: "`null` mientras no exista la carga de imágenes."
+        declaredAt:
+          type: string
+          format: date-time
+
+    SoatRequest:
+      type: object
+      description: |
+        RN-36. Inicio ≤ hoy ≤ fin (si no: `SOAT_NOT_VALID`) y vigencia de `max_dias_soat`
+        días como máximo (366 por defecto, colección `app`). La foto del certificado es opcional hasta que exista la carga de imágenes.
+      required: [insurer, policyNumber, startDate, endDate]
+      properties:
+        insurer:
+          type: string
+          minLength: 1
+          maxLength: 60
+          description: De la lista fija del frontend o el texto de «Otra».
+          example: Rímac Seguros
+        policyNumber:
+          type: string
+          pattern: "^[A-Za-z0-9-]{6,20}$"
+          description: Se guarda en mayúsculas.
+          example: 2401-123456
+        startDate:
+          type: string
+          format: date
+          example: "2026-03-15"
+        endDate:
+          type: string
+          format: date
+          example: "2027-03-15"
+        photoFileId:
+          allOf:
+            - $ref: "#/components/schemas/PhotoFileId"
+          description: Foto del certificado, subida con el propósito `SOAT_PHOTO`.
+
+    VehicleCreateRequest:
+      type: object
+      required:
+        [plate, type, brand, model, color, year, seats, ownerDni, acceptedTerms, soat]
+      properties:
+        plate:
+          $ref: "#/components/schemas/Plate"
+        type:
+          $ref: "#/components/schemas/VehicleType"
+        year:
+          $ref: "#/components/schemas/VehicleYear"
+        seats:
+          $ref: "#/components/schemas/VehicleSeats"
+        ownerDni:
+          type: string
+          pattern: '^\d{8}$'
+          example: "45678912"
+        isOwner:
+          type: boolean
+          default: false
+          description: Casilla «Soy el propietario del vehículo». Es opcional.
+        acceptedTerms:
+          type: boolean
+          const: true
+          description: Debe ser `true`; el backend guarda la fecha de aceptación.
+        brand:
+          type: string
+          minLength: 1
+          maxLength: 40
+          example: Toyota
+        model:
+          type: string
+          minLength: 1
+          maxLength: 40
+          example: Yaris
+        color:
+          type: string
+          minLength: 1
+          maxLength: 30
+          example: Blanco
+        photoFileId:
+          allOf:
+            - $ref: "#/components/schemas/PhotoFileId"
+          description: Foto del vehículo. Es opcional en el registro.
+        accessibility:
+          $ref: "#/components/schemas/VehicleAccessibility"
+        soat:
+          allOf:
+            - $ref: "#/components/schemas/SoatRequest"
+          description: Obligatorio (RN-36).
+
+    VehicleUpdateRequest:
+      type: object
+      required: [plate, type, brand, model, color, year, seats, acceptedTerms, soat]
+      properties:
+        plate:
+          $ref: "#/components/schemas/Plate"
+        type:
+          $ref: "#/components/schemas/VehicleType"
+        brand:
+          type: string
+          minLength: 1
+          maxLength: 40
+          example: Toyota
+        model:
+          type: string
+          minLength: 1
+          maxLength: 40
+          example: Yaris
+        color:
+          type: string
+          minLength: 1
+          maxLength: 30
+          example: Blanco
+        photoFileId:
+          allOf:
+            - $ref: "#/components/schemas/PhotoFileId"
+          description: |
+            Foto nueva. Si no se envía, se conserva la actual; es obligatorio si el
+            vehículo aún no tiene foto.
+        year:
+          $ref: "#/components/schemas/VehicleYear"
+        seats:
+          $ref: "#/components/schemas/VehicleSeats"
+        ownerDni:
+          type: string
+          pattern: '^\d{8}$'
+          description: |
+            Opcional. Solo se usa si el usuario aún no tiene vehículo y la actualización lo
+            registra; si el vehículo ya existe, se ignora.
+          example: "45678912"
+        isOwner:
+          type: boolean
+          description: |
+            Casilla «Soy el propietario legal o conductor autorizado». Es opcional; si no
+            se envía, se conserva el valor actual (`false` si el vehículo es nuevo).
+        acceptedTerms:
+          type: boolean
+          const: true
+        accessibility:
+          allOf:
+            - $ref: "#/components/schemas/VehicleAccessibility"
+          description: Si no se envía, se conserva la actual.
+        soat:
+          allOf:
+            - $ref: "#/components/schemas/SoatRequest"
+          description: Obligatorio (RN-15, RN-36). Sin foto nueva se conserva la del certificado anterior.
+
+    Plate:
+      type: string
+      pattern: "^[A-Za-z0-9]{3}-?[A-Za-z0-9]{3,4}$"
+      description: |
+        Placa con el formato del Perú (RN-07). El backend la guarda en mayúsculas y con guion (`ABC-123`); es
+        única entre todos los usuarios.
+      example: ABC-123
+
+    VehicleYear:
+      type: integer
+      description: |
+        Año de fabricación; como mínimo `anio_minimo_vehiculo` (2000 por defecto, colección `app`, RN-31) y
+        como máximo el año actual (RN-08).
+      example: 2021
+
+    VehicleSeats:
+      type: integer
+      minimum: 1
+      description: |
+        Plazas que el conductor comparte, sin contar la suya; entre 1 y `max_asientos_vehiculo` (10 por
+        defecto, colección `app`, RN-31) (RN-09).
+      example: 3
+
+    # ----------------------------------------------------------------- Viajes
+    RideDirection:
+      type: string
+      enum: [TO_CAMPUS, TO_HOME]
+      description: |
+        Sentido del viaje. En MongoDB, `IDA_UNIVERSIDAD` y `REGRESO_CASA`. En
+        `TO_CAMPUS` el destino es la sede; en `TO_HOME`, el origen.
+
+    RideStatus:
+      type: string
+      enum: [PUBLISHED, IN_PROGRESS, COMPLETED, CANCELLED]
+      description: En MongoDB, `PUBLICADO`, `EN_CURSO`, `COMPLETADO` y `CANCELADO`.
+
+    RideDriver:
+      type: object
+      description: Copia del conductor dentro del viaje.
+      required: [id, name, photoUrl, rating]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        name:
+          type: string
+          description: Primer nombre e inicial del apellido.
+          example: Carlos M.
+        photoUrl:
+          type: [string, "null"]
+        rating:
+          oneOf:
+            - $ref: "#/components/schemas/Rating"
+            - type: "null"
+
+    RideVehicle:
+      type: object
+      description: Copia del vehículo dentro del viaje.
+      required: [brand, model, color, plate, wheelchairAccessible, soatEndDate]
+      properties:
+        brand:
+          type: string
+          example: Toyota
+        model:
+          type: string
+          example: Yaris
+        color:
+          type: string
+          example: Blanco
+        plate:
+          type: string
+          example: ABC-123
+        wheelchairAccessible:
+          type: boolean
+          description: Vehículo apto para movilidad reducida (RN-18).
+        soatEndDate:
+          type: [string, "null"]
+          format: date
+          description: Fin del SOAT declarado (RN-36); `null` si no hay SOAT.
+
+    RideBase:
+      type: object
+      required:
+        - id
+        - status
+        - direction
+        - departureTime
+        - pricePerSeat
+        - totalSeats
+        - availableSeats
+        - distanceKm
+        - durationMin
+        - driver
+        - vehicle
+        - conditions
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        status:
+          $ref: "#/components/schemas/RideStatus"
+        direction:
+          $ref: "#/components/schemas/RideDirection"
+        departureTime:
+          type: string
+          format: date-time
+          example: "2026-10-09T13:30:00Z"
+        pricePerSeat:
+          type: integer
+          minimum: 1
+          maximum: 10
+          description: Aporte por plaza, en créditos.
+          example: 5
+        totalSeats:
+          type: integer
+          example: 3
+        availableSeats:
+          type: integer
+          example: 3
+        distanceKm:
+          type: number
+          description: Distancia en línea recta entre origen, paradas y destino.
+          example: 8.5
+        durationMin:
+          type: integer
+          description: Duración estimada a partir de la distancia, a 35 km/h; como mínimo 1 minuto.
+          example: 15
+        driver:
+          $ref: "#/components/schemas/RideDriver"
+        vehicle:
+          $ref: "#/components/schemas/RideVehicle"
+        conditions:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+          example: [No se admite desvíos, Máximo de espera 5 minutos]
+        campus:
+          $ref: "#/components/schemas/RideCampus"
+        startedAt:
+          type: [string, "null"]
+          format: date-time
+          description: Hora de inicio (RN-43); `null` mientras el viaje no se inicia.
+
+    RideSummary:
+      description: Viaje en el listado del dashboard (colección `viajes`), sin coordenadas.
+      allOf:
+        - $ref: "#/components/schemas/RideBase"
+        - type: object
+          required: [origin, destination]
+          properties:
+            origin:
+              $ref: "#/components/schemas/PlaceSummary"
+            destination:
+              $ref: "#/components/schemas/PlaceSummary"
+
+    RideCampus:
+      type: [object, "null"]
+      description: |
+        Copia de la sede dentro del viaje. `city` es la etiqueta del dashboard (RN-49): el
+        nombre del distrito de la sede (`sedes.distrito.nombre`), copiado al publicar.
+      required: [id, name, city]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        name:
+          type: string
+          example: UTP Sede Trujillo
+        city:
+          type: [string, "null"]
+          description: "`null` en los viajes publicados antes de copiar la ciudad."
+          example: Trujillo
+
+    RidePage:
+      type: object
+      required: [data, page, hasMore, activeBooking, bookingBlock]
+      properties:
+        data:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/RideSummary"
+        page:
+          type: integer
+          example: 1
+        hasMore:
+          type: boolean
+          description: Hay otra página.
+        activeBooking:
+          oneOf:
+            - $ref: "#/components/schemas/ActiveBooking"
+            - type: "null"
+        bookingBlock:
+          oneOf:
+            - $ref: "#/components/schemas/CancellationBlock"
+            - type: "null"
+          description: Bloqueo del pasajero por cancelaciones (RN-38).
+
+    ActiveBooking:
+      type: object
+      description: Reserva `CONFIRMADA` o `EN_VIAJE` del usuario (RN-23).
+      required: [id, rideId, departureTime, origin, destination]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        rideId:
+          $ref: "#/components/schemas/ObjectId"
+        departureTime:
+          type: string
+          format: date-time
+        origin:
+          type: string
+          example: UTP Sede Trujillo
+        destination:
+          type: string
+          example: Urb. El Golf
+
+    CancellationCounter:
+      type: object
+      description: |
+        Cancelaciones en los últimos `ventana_cancelaciones_dias` (30): del conductor (RN-30)
+        o del pasajero (RN-38). `blockedUntil` es el bloqueo actual y
+        `blockedUntilIfCancelled` el que tendría con una cancelación más ahora (17-D); ambos
+        son `null` si no aplican.
+      required: [count, limit, windowDays, blockedUntil, blockedUntilIfCancelled]
+      properties:
+        count:
+          type: integer
+          example: 3
+        limit:
+          type: integer
+          description: "`max_cancelaciones_conductor` (10) o `max_cancelaciones_pasajero` (5)."
+          example: 10
+        windowDays:
+          type: integer
+          example: 30
+        blockedUntil:
+          type: [string, "null"]
+          format: date-time
+        blockedUntilIfCancelled:
+          type: [string, "null"]
+          format: date-time
+
+    DriverRide:
+      type: object
+      description: |
+        Viaje del conductor con sus reservas activas (RN-22: la asistencia de movilidad se
+        agregará cuando el perfil la guarde). Se cancela hasta `cancellableUntil` (RN-26) y se
+        inicia entre `startableFrom` y `startableUntil` (RN-43).
+      required: [ride, passengers, cancellableUntil, startableFrom, startableUntil]
+      properties:
+        ride:
+          $ref: "#/components/schemas/RideSummary"
+        passengers:
+          type: array
+          items:
+            $ref: "#/components/schemas/RidePassenger"
+        cancellableUntil:
+          type: string
+          format: date-time
+        startableFrom:
+          type: string
+          format: date-time
+        startableUntil:
+          type: string
+          format: date-time
+
+    RidePassenger:
+      type: object
+      required:
+        [bookingId, id, name, photoUrl, rating, seats, totalCredits, status, mobilityAssistance]
+      properties:
+        bookingId:
+          $ref: "#/components/schemas/ObjectId"
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        name:
+          type: string
+          example: Lucía R.
+        photoUrl:
+          type: [string, "null"]
+        rating:
+          oneOf:
+            - $ref: "#/components/schemas/Rating"
+            - type: "null"
+        seats:
+          type: integer
+          example: 2
+        totalCredits:
+          type: integer
+          example: 12
+        status:
+          type: string
+          enum: [CONFIRMED, IN_RIDE, NO_SHOW]
+        mobilityAssistance:
+          oneOf:
+            - $ref: "#/components/schemas/MobilityAssistance"
+            - type: "null"
+          description: |
+            Copia que guardó la reserva al crearse (RN-21); cambios posteriores del perfil no la
+            modifican. Solo la recibe el conductor del viaje (RN-22).
+
+    MyBookings:
+      type: object
+      required: [active, cancelled, cancellations]
+      properties:
+        active:
+          oneOf:
+            - $ref: "#/components/schemas/OwnBooking"
+            - type: "null"
+        cancelled:
+          type: array
+          description: Reservas que le cancelaron el conductor o el sistema en las últimas 24 h.
+          items:
+            $ref: "#/components/schemas/OwnBooking"
+        cancellations:
+          $ref: "#/components/schemas/CancellationCounter"
+
+    OwnBooking:
+      type: object
+      required: [id, status, cancelledBy, seats, totalCredits, cancellableUntil, ride]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        status:
+          type: string
+          enum: [CONFIRMED, IN_RIDE, CANCELLED]
+        cancelledBy:
+          type: [string, "null"]
+          enum: [DRIVER, SYSTEM, null]
+          description: "Solo en las canceladas: «Cancelado por el conductor» o «Cancelado: el viaje no se inició»."
+        seats:
+          type: integer
+        totalCredits:
+          type: integer
+          description: Créditos retenidos (plazas × precio por plaza).
+        cancellableUntil:
+          type: string
+          format: date-time
+          description: Salida menos `minutos_limite_cancelacion` (30) (RN-25).
+        ride:
+          $ref: "#/components/schemas/RideSummary"
+
+    RideCancelRequest:
+      type: object
+      properties:
+        reason:
+          type: [string, "null"]
+          maxLength: 200
+          description: "Motivo opcional. Mensaje: «El motivo debe tener como máximo 200 caracteres»."
+
+    RideStartRequest:
+      type: object
+      required: [boardedBookingIds]
+      properties:
+        boardedBookingIds:
+          type: array
+          description: "Reservas cuyos pasajeros subieron (17-E). Sin la lista: «Indica qué pasajeros subieron»."
+          items:
+            $ref: "#/components/schemas/ObjectId"
+
+    MyBooking:
+      type: object
+      description: Reserva `CONFIRMADA` o `EN_VIAJE` del usuario en el viaje consultado (P09, 09-B).
+      required: [id, status, seats, totalCredits, cancellableUntil]
+      properties:
+        id:
+          $ref: "#/components/schemas/ObjectId"
+        status:
+          type: string
+          enum: [CONFIRMED, IN_RIDE]
+          description: "`CONFIRMADA` y `EN_VIAJE` en la base de datos («Confirmada», «En viaje»)."
+        seats:
+          type: integer
+          example: 2
+        totalCredits:
+          type: integer
+          description: Créditos retenidos (plazas × precio por plaza).
+          example: 12
+        cancellableUntil:
+          type: string
+          format: date-time
+          description: Salida menos `minutos_limite_cancelacion` (30) (RN-25).
+          example: "2026-10-29T18:50:00Z"
+
+    PlaceSummary:
+      type: object
+      required: [label]
+      properties:
+        label:
+          type: string
+          example: Huaca del Dragón (Arco Iris)
+        address:
+          type: [string, "null"]
+          example: La Esperanza, Trujillo
+
+    RideDetail:
+      description: Viaje con la ruta completa para el mapa (colección `viajes`).
+      allOf:
+        - $ref: "#/components/schemas/RideBase"
+        - type: object
+          required: [origin, destination, stops, createdAt]
+          properties:
+            origin:
+              $ref: "#/components/schemas/Place"
+            destination:
+              $ref: "#/components/schemas/Place"
+            stops:
+              type: array
+              maxItems: 5
+              description: Paradas intermedias, en el orden del recorrido.
+              items:
+                $ref: "#/components/schemas/Place"
+            createdAt:
+              type: string
+              format: date-time
+
+    PublishLimits:
+      type: object
+      required: [departureFrom, departureTo, minPrice, maxPrice, maxStops, maxConditions]
+      properties:
+        departureFrom:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          description: "`hora_minima_salida` en hora de Perú (RN-12)."
+          example: "06:00"
+        departureTo:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          description: "`hora_maxima_salida` en hora de Perú (RN-12)."
+          example: "23:00"
+        minPrice:
+          type: integer
+          description: "`precio_minimo_plaza` (RN-13)."
+          example: 1
+        maxPrice:
+          type: integer
+          description: "`precio_maximo_plaza` (RN-13)."
+          example: 10
+        maxStops:
+          type: integer
+          description: "`max_paradas` (RN-10)."
+          example: 5
+        maxConditions:
+          type: integer
+          description: "`max_condiciones` (RN-10)."
+          example: 10
+
+    RideCreateRequest:
+      type: object
+      required:
+        [direction, departureTime, origin, destination, pricePerSeat, seats]
+      properties:
+        direction:
+          $ref: "#/components/schemas/RideDirection"
+        departureTime:
+          type: string
+          format: date-time
+          description: |
+            Debe ser una fecha futura, con hora de Perú entre `hora_minima_salida` y
+            `hora_maxima_salida` (6:00 y 23:00 por defecto, colección `app`, RN-31) (RN-12);
+            si la mínima es posterior a la máxima, el horario cruza la medianoche.
+          example: "2026-10-09T12:30:00Z"
+        origin:
+          $ref: "#/components/schemas/Place"
+        destination:
+          $ref: "#/components/schemas/Place"
+        stops:
+          type: array
+          default: []
+          description: |
+            Paradas intermedias, en el orden del recorrido; como máximo `max_paradas` (5 por defecto,
+            colección `app`, RN-31) (RN-10).
+          items:
+            $ref: "#/components/schemas/Place"
+        pricePerSeat:
+          type: integer
+          description: |
+            Aporte por plaza, en créditos (1 crédito = 1 sol); entre `precio_minimo_plaza` y
+            `precio_maximo_plaza` (1 y 10 por defecto, colección `app`, RN-31) (RN-13).
+          example: 5
+        seats:
+          type: integer
+          minimum: 1
+          description: Plazas ofrecidas; como máximo, las plazas del vehículo (RN-11).
+          example: 3
+        conditions:
+          type: array
+          default: []
+          description: |
+            Como máximo `max_condiciones` (10 por defecto, colección `app`, RN-31) (RN-10).
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+
+    # --------------------------------------------------------------- Reservas
+    ReserveRideRequest:
+      type: object
+      properties:
+        seats:
+          type: integer
+          minimum: 1
+          default: 1
+          description: Plazas a reservar.
+
+    # --------------------------------------------------------------- Billetera
+    Wallet:
+      type: object
+      description: "Billetera (P21). Origen: `usuarios`, `movimientos_creditos`, `retiros` y `reservas`."
+      required: [available, held, withdrawable, activeMode, driver, heldBooking, pendingWithdrawal, lastYapePhone, limits]
+      properties:
+        available:
+          type: integer
+          example: 96
+        held:
+          type: integer
+          example: 0
+        withdrawable:
+          type: integer
+          example: 78
+        activeMode:
+          $ref: "#/components/schemas/Role"
+        driver:
+          type: boolean
+          description: Tiene el rol `DRIVER` (puede retirar).
+        heldBooking:
+          type: [object, "null"]
+          properties:
+            id: { $ref: "#/components/schemas/ObjectId" }
+            rideId: { $ref: "#/components/schemas/ObjectId" }
+            departureTime: { type: string, format: date-time }
+            origin: { type: string }
+            destination: { type: string }
+            credits: { type: integer }
+        pendingWithdrawal:
+          type: [object, "null"]
+          properties:
+            id: { $ref: "#/components/schemas/ObjectId" }
+            credits: { type: integer }
+            phoneLast3: { type: string, example: "321" }
+            requestedAt: { type: string, format: date-time }
+        lastYapePhone:
+          type: [string, "null"]
+          example: "987654321"
+        limits:
+          type: object
+          description: Parámetros de RN-41 y RN-42 (colección `app`).
+          properties:
+            topUpMin: { type: integer, example: 5 }
+            topUpMax: { type: integer, example: 200 }
+            withdrawalMin: { type: integer, example: 10 }
+
+    MovementType:
+      type: string
+      enum: [TOP_UP, BOOKING_HOLD, REFUND, RIDE_EARNING, WITHDRAWAL, WITHDRAWAL_REVERSAL]
+      description: |
+        `RECARGA`, `RETENCION_RESERVA`, `REEMBOLSO`, `COBRO_VIAJE`, `RETIRO` y
+        `REVERSION_RETIRO` en `movimientos_creditos`.
+
+    WithdrawalStatus:
+      type: string
+      enum: [PENDING, PAID, REJECTED]
+      description: "`PENDIENTE` («En proceso»), `PAGADO` («Pagado») y `RECHAZADO` («Rechazado»)."
+
+    Movement:
+      type: object
+      required: [id, type, amount, balanceAfter, description, createdAt, withdrawal]
+      properties:
+        id: { $ref: "#/components/schemas/ObjectId" }
+        type: { $ref: "#/components/schemas/MovementType" }
+        amount:
+          type: integer
+          description: Con signo; positivo es abono.
+          example: 9
+        balanceAfter: { type: integer, example: 96 }
+        description:
+          type: string
+          example: Mateo R. · Urb. California → Campus UTP Trujillo
+        createdAt: { type: string, format: date-time }
+        withdrawal:
+          type: [object, "null"]
+          description: Solo en `WITHDRAWAL` y `WITHDRAWAL_REVERSAL`, con el estado actual del retiro.
+          properties:
+            id: { $ref: "#/components/schemas/ObjectId" }
+            status: { $ref: "#/components/schemas/WithdrawalStatus" }
+            rejectionReason: { type: [string, "null"] }
+
+    MovementPage:
+      type: object
+      required: [data, page, hasMore]
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/Movement" }
+        page: { type: integer }
+        hasMore: { type: boolean }
+
+    TopUpRequest:
+      type: object
+      required: [amount, operationCode]
+      properties:
+        amount:
+          type: integer
+          description: Soles, entre `recarga_minima` (5) y `recarga_maxima` (200).
+          example: 20
+        operationCode:
+          type: string
+          pattern: "^\\d{6,12}$"
+          example: "08451236"
+
+    TopUp:
+      type: object
+      required: [credits, balance, operationCode, createdAt]
+      properties:
+        credits: { type: integer, example: 20 }
+        balance: { type: integer, example: 58 }
+        operationCode: { type: string, example: "08451236" }
+        createdAt: { type: string, format: date-time }
+
+    WithdrawalRequest:
+      type: object
+      required: [amount, yapePhone]
+      properties:
+        amount:
+          type: integer
+          description: Créditos, desde `retiro_minimo` (10) hasta el saldo retirable.
+          example: 50
+        yapePhone:
+          type: string
+          pattern: "^9\\d{8}$"
+          example: "987654321"
+
+    Withdrawal:
+      type: object
+      required: [id, credits, phoneLast3, status, requestedAt, balance]
+      properties:
+        id: { $ref: "#/components/schemas/ObjectId" }
+        credits: { type: integer, example: 50 }
+        phoneLast3: { type: string, example: "321" }
+        status: { $ref: "#/components/schemas/WithdrawalStatus" }
+        requestedAt: { type: string, format: date-time }
+        balance:
+          type: integer
+          description: Saldo disponible después del descuento.
+          example: 46
+
+    # --------------------------------------------------------------- Historial
+    HistoryPage:
+      type: object
+      required: [data, page, hasMore]
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/HistoryEntry" }
+        page: { type: integer }
+        hasMore: { type: boolean }
+
+    HistoryEntry:
+      type: object
+      description: |
+        Viaje terminado. Como pasajero, `id` es la reserva y `status` sale de ella; como
+        conductor, `id` es el viaje. `credits`: como pasajero, lo que pagó (`COMPLETED`), le
+        devolvieron (`CANCELLED`) o se pagó al conductor (`NO_SHOW`), 0 en reservas anteriores
+        a la billetera; como conductor, lo cobrado de los que subieron y de los ausentes.
+        `seats` y `driver` solo como pasajero; `passengers`, `noShows` y `refundedBookings`
+        solo como conductor. `rating` solo en viajes completados que se califican.
+      required: [id, rideId, role, status, departureTime, origin, destination, credits]
+      properties:
+        id: { $ref: "#/components/schemas/ObjectId" }
+        rideId: { $ref: "#/components/schemas/ObjectId" }
+        role: { type: string, enum: [PASSENGER, DRIVER] }
+        status: { type: string, enum: [COMPLETED, CANCELLED, NO_SHOW] }
+        cancelledBy: { type: [string, "null"], enum: [PASSENGER, DRIVER, SYSTEM, null] }
+        departureTime: { type: string, format: date-time }
+        finishedAt: { type: [string, "null"], format: date-time }
+        campus: { $ref: "#/components/schemas/RideCampus" }
+        origin: { $ref: "#/components/schemas/PlaceSummary" }
+        destination: { $ref: "#/components/schemas/PlaceSummary" }
+        seats: { type: [integer, "null"] }
+        credits: { type: integer, example: 12 }
+        driver:
+          oneOf:
+            - $ref: "#/components/schemas/RideDriver"
+            - type: "null"
+        vehicle:
+          oneOf:
+            - $ref: "#/components/schemas/RatingVehicle"
+            - type: "null"
+        passengers:
+          type: [array, "null"]
+          description: Pasajeros que subieron (reservas `COMPLETADA`).
+          items:
+            type: object
+            required: [bookingId, id, name, seats]
+            properties:
+              bookingId: { $ref: "#/components/schemas/ObjectId" }
+              id: { $ref: "#/components/schemas/ObjectId" }
+              name: { type: string, example: Lucía R. }
+              photoUrl: { type: [string, "null"] }
+              seats: { type: integer, example: 2 }
+        noShows: { type: [integer, "null"], description: "Pasajeros que no se presentaron." }
+        refundedBookings:
+          type: [integer, "null"]
+          description: Reservas reembolsadas al cancelarse el viaje (por el conductor o el sistema).
+        rating:
+          oneOf:
+            - $ref: "#/components/schemas/HistoryRating"
+            - type: "null"
+
+    HistoryRating:
+      type: object
+      description: |
+        `deadline` = `fecha_fin` + `dias_para_calificar` (24 h); `open` es `false` si ya venció.
+        `pending` es a cuántas personas falta calificar y `given`, las ya calificadas con su
+        puntaje, sin comentario.
+      required: [deadline, open, pending, given]
+      properties:
+        deadline: { type: [string, "null"], format: date-time }
+        open: { type: boolean }
+        pending: { type: integer, minimum: 0 }
+        given:
+          type: array
+          items:
+            type: object
+            required: [userId, name, score]
+            properties:
+              userId: { $ref: "#/components/schemas/ObjectId" }
+              name: { type: string, example: Carlos M. }
+              score: { type: integer, minimum: 1, maximum: 5 }
+
+    # ---------------------------------------------------------- Calificaciones
+    RatingVehicle:
+      type: object
+      required: [brand, model, color, plate]
+      properties:
+        brand: { type: string, example: Toyota }
+        model: { type: string, example: Yaris }
+        color: { type: string, example: Blanco }
+        plate: { type: string, example: ABC-123 }
+
+    RatingContext:
+      type: object
+      required: [ride, role, deadline, open, targets]
+      properties:
+        ride:
+          type: object
+          required: [id, departureTime, origin, destination]
+          properties:
+            id: { $ref: "#/components/schemas/ObjectId" }
+            departureTime: { type: string, format: date-time }
+            finishedAt: { type: [string, "null"], format: date-time }
+            campus: { $ref: "#/components/schemas/RideCampus" }
+            origin: { $ref: "#/components/schemas/PlaceSummary" }
+            destination: { $ref: "#/components/schemas/PlaceSummary" }
+        role:
+          type: string
+          enum: [PASSENGER, DRIVER]
+          description: Rol del usuario autenticado en el viaje.
+        deadline: { type: [string, "null"], format: date-time }
+        open: { type: boolean }
+        targets:
+          type: array
+          items:
+            type: object
+            required: [bookingId, userId, name, role, rated]
+            properties:
+              bookingId:
+                $ref: "#/components/schemas/ObjectId"
+              userId: { $ref: "#/components/schemas/ObjectId" }
+              name: { type: string, example: Carlos M. }
+              photoUrl: { type: [string, "null"] }
+              role: { type: string, enum: [DRIVER, PASSENGER] }
+              seats: { type: [integer, "null"], description: Solo en pasajeros. }
+              vehicle:
+                description: Solo en el conductor.
+                oneOf:
+                  - $ref: "#/components/schemas/RatingVehicle"
+                  - type: "null"
+              rated: { type: boolean }
+
+    RatingRequest:
+      type: object
+      required: [bookingId, score]
+      properties:
+        bookingId: { $ref: "#/components/schemas/ObjectId" }
+        score: { type: integer, minimum: 1, maximum: 5, example: 4 }
+        comment:
+          type: [string, "null"]
+          maxLength: 200
+          description: Opcional; en blanco se guarda como `null`. Solo lo ve su autor.
+          example: Puntual y manejó con cuidado.
+
+    RideRating:
+      type: object
+      required: [id, rideId, bookingId, ratedUserId, ratedRole, score, createdAt]
+      properties:
+        id: { $ref: "#/components/schemas/ObjectId" }
+        rideId: { $ref: "#/components/schemas/ObjectId" }
+        bookingId: { $ref: "#/components/schemas/ObjectId" }
+        ratedUserId: { $ref: "#/components/schemas/ObjectId" }
+        ratedRole: { type: string, enum: [DRIVER, PASSENGER] }
+        score: { type: integer, minimum: 1, maximum: 5 }
+        comment: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+
+    NotificationType:
+      type: string
+      description: Tipos de RF-13; `title` es su nombre («Nueva reserva», «Viaje completado», …).
+      enum:
+        - NUEVA_RESERVA
+        - RESERVA_CANCELADA
+        - VIAJE_CANCELADO
+        - RECORDATORIO_SALIDA
+        - VIAJE_INICIADO
+        - NO_SE_PRESENTO
+        - VIAJE_COMPLETADO
+        - RETIRO_RECHAZADO
+
+    Notification:
+      type: object
+      required: [id, type, title, message, assistance, rideId, bookingId, read, createdAt]
+      properties:
+        id: { $ref: "#/components/schemas/ObjectId" }
+        type: { $ref: "#/components/schemas/NotificationType" }
+        title: { type: string, example: Nueva reserva }
+        message:
+          type: string
+          description: Texto ya armado con los datos del momento del evento (tabla de RF-13); no se actualiza.
+          example: Valeria R. reservó 1 plaza(s) en tu viaje del 09/10 08:30.
+        assistance:
+          type: [string, "null"]
+          description: |
+            «Necesita asistencia: {tipo}.» Solo en `NUEVA_RESERVA`, solo para el conductor y
+            nunca con la nota (RN-22, RNF-13). La bandeja lo muestra en su propia línea.
+          example: "Necesita asistencia: Silla de ruedas."
+        rideId:
+          type: [string, "null"]
+          description: Viaje relacionado; `null` en `RETIRO_RECHAZADO`.
+        bookingId:
+          type: [string, "null"]
+          description: Reserva relacionada; `null` en el `VIAJE_COMPLETADO` del conductor y en `RETIRO_RECHAZADO`.
+        read: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    NotificationInbox:
+      type: object
+      required: [data, unreadCount]
+      properties:
+        data:
+          type: array
+          maxItems: 50
+          items: { $ref: "#/components/schemas/Notification" }
+        unreadCount: { type: integer, minimum: 0, example: 2 }
+
+    UnreadCount:
+      type: object
+      required: [unreadCount]
+      properties:
+        unreadCount: { type: integer, minimum: 0, example: 3 }
